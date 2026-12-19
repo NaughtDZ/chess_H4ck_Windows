@@ -139,6 +139,15 @@ def build_summary_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
     ]
 
 
+def build_followup_messages(
+    history: List[Dict[str, str]], question: str
+) -> List[Dict[str, str]]:
+    """Append a user question to a copy of one page's own chat history."""
+    return [dict(message) for message in history] + [
+        {"role": "user", "content": question}
+    ]
+
+
 def chat_completions_url(base_url: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if not base:
@@ -175,7 +184,7 @@ def chat_completion(
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "ChessAssistant/2.6",
+        "User-Agent": "ChessAssistant/2.7",
     }
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"

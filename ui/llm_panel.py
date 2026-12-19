@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional
 import config
 from core.llm_assist import (
     LLMError,
+    build_followup_messages,
     build_position_messages,
     build_summary_messages,
     chat_completion,
@@ -30,6 +31,7 @@ PLACEHOLDER_TEXT = """## 暂无 AI 输出
 - 也可点「分析当前局面」手动请求；对局结束后点「总结全局棋谱」做完整复盘。
 - 每次 AI 输出占用一页，用下方「◀ 上页」「下页 ▶」翻页；「清空」会删除所有页。
 - AI 回复中的 Markdown（标题、粗体、列表、表格、代码块等）会自动渲染。
+- 在下方「问 AI」输入问题并发送，提问与回答会保留在当前页；同一页的问答会作为上下文，不同页之间互不影响。
 - 勾选「关闭思考」后，请求体会附加 `reasoning_effort: "none"`（需要服务端支持）。
 - API Key 只保存在本次运行内存中。
 """
@@ -72,6 +74,7 @@ class LLMPanel(tk.Toplevel):
         self._request_seq = 0
         self._busy = False
         self._current_request_id: Optional[int] = None
+        self._current_request_info: Optional[Dict[str, Any]] = None
         self._pending_auto = False
         self._last_auto_signature: Optional[tuple] = None
         self._config_touched = False
@@ -86,6 +89,7 @@ class LLMPanel(tk.Toplevel):
         self.var_proxy = tk.StringVar(value="")
         self.var_auto = tk.BooleanVar(value=True)
         self.var_disable_thinking = tk.BooleanVar(value=False)
+        self.var_question = tk.StringVar(value="")
         self.var_status = tk.StringVar(value="就绪：请先填写并核对 API 配置")
         self.var_page_info = tk.StringVar(value="0 / 0")
 
@@ -205,6 +209,38 @@ class LLMPanel(tk.Toplevel):
             foreground="#fca5a5",
             font=("Microsoft YaHei UI", 9),
         )
+        self.txt.tag_configure(
+            "turn_label",
+            foreground="#facc15",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            spacing1=3,
+        )
+
+        ask = tk.Frame(self, bg=BG)
+        ask.pack(fill=tk.X, padx=12, pady=(0, 4))
+        tk.Label(
+            ask,
+            text="问 AI",
+            font=("Segoe UI", 8),
+            fg=MUTED,
+            bg=BG,
+        ).pack(side=tk.LEFT, padx=(0, 5))
+        self.entry_question = tk.Entry(
+            ask,
+            textvariable=self.var_question,
+            font=("Microsoft YaHei UI", 9),
+            bg=EDIT_BG,
+            fg=FG,
+            insertbackground=FG,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=ACCENT,
+        )
+        self.entry_question.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
+        self.entry_question.bind("<Return>", self._on_send_question)
+        self.btn_ask = self._make_button(ask, "发送", self._on_send_question)
+        self.btn_ask.pack(side=tk.RIGHT)
 
         nav = tk.Frame(self, bg=BG)
         nav.pack(fill=tk.X, padx=12, pady=(0, 8))
@@ -311,7 +347,7 @@ class LLMPanel(tk.Toplevel):
         self._visible = True
         try:
             self._panel_height = min(
-                max(int(self.parent.winfo_height()) + 56, 680),
+                max(int(self.parent.winfo_height()) + 92, 716),
                 max(500, self.winfo_screenheight() - 100),
             )
         except tk.TclError:
@@ -430,7 +466,7 @@ class LLMPanel(tk.Toplevel):
     # ------------------------------------------------------------------
     # Paginated display
     # ------------------------------------------------------------------
-    def _render_display(self) -> None:
+    def _render_display(self, scroll_to_bottom: bool = False) -> None:
         try:
             self.txt.configure(state="normal")
             self.txt.delete("1.0", "end")
@@ -444,7 +480,7 @@ class LLMPanel(tk.Toplevel):
                 self.var_page_info.set(f"{self._page_index + 1} / {len(self.pages)}")
                 self.txt.insert(
                     "end",
-                    f"第 {self._page_index + 1} / {len(self.pages)} 页 · {page['header']}\n",
+                    f"第 {self._page_index + 1}/{len(self.pages)} 页 · {page['header']}\n",
                     ("page_header",),
                 )
                 if page.get("error"):
@@ -453,8 +489,16 @@ class LLMPanel(tk.Toplevel):
                     )
                 else:
                     render_markdown(self.txt, page.get("content") or "")
+                    for turn in page.get("turns", []):
+                        self.txt.insert(
+                            "end", "\n" + "─" * 42 + "\n", ("md_hr",)
+                        )
+                        self.txt.insert("end", "你：\n", ("turn_label",))
+                        render_markdown(self.txt, turn.get("question", ""))
+                        self.txt.insert("end", "AI：\n", ("turn_label",))
+                        render_markdown(self.txt, turn.get("answer", ""))
             self.txt.configure(state="disabled")
-            self.txt.yview_moveto(0.0)
+            self.txt.yview_moveto(1.0 if scroll_to_bottom else 0.0)
         except tk.TclError:
             pass
         self._update_nav_buttons()
@@ -470,6 +514,13 @@ class LLMPanel(tk.Toplevel):
                 state="normal" if has_pages and self._page_index < count - 1 else "disabled"
             )
             self.btn_clear.configure(state="normal" if has_pages else "disabled")
+            current_ok = (
+                has_pages
+                and 0 <= self._page_index < count
+                and not self.pages[self._page_index].get("error")
+            )
+            if hasattr(self, "btn_ask"):
+                self.btn_ask.configure(state="normal" if current_ok else "disabled")
             if not has_pages:
                 self.var_page_info.set("0 / 0")
         except tk.TclError:
@@ -481,14 +532,18 @@ class LLMPanel(tk.Toplevel):
         content: str,
         meta: Dict[str, Any],
         error: bool = False,
+        messages: Optional[List[Dict[str, str]]] = None,
     ) -> None:
         if kind == "summary":
-            header = f"全局棋谱总结 · 共 {meta.get('move_count', 0)} 步"
+            header = f"全局总结 · 共 {meta.get('move_count', 0)} 步"
         else:
             side = meta.get("side_to_move", "")
-            header = f"当前局面点评 · 第 {meta.get('move_count', 0)} 步 · 轮到{side}"
+            header = f"局面点评 · {meta.get('move_count', 0)} 步 · {side}走"
         if error:
             header += " · 请求失败"
+        page_messages = [dict(message) for message in (messages or [])]
+        if page_messages and not error:
+            page_messages.append({"role": "assistant", "content": content})
         self.pages.append(
             {
                 "kind": kind,
@@ -496,6 +551,8 @@ class LLMPanel(tk.Toplevel):
                 "content": content,
                 "meta": meta,
                 "error": error,
+                "messages": page_messages,
+                "turns": [],
             }
         )
         self._page_index = len(self.pages) - 1
@@ -516,13 +573,55 @@ class LLMPanel(tk.Toplevel):
         self._page_index = -1
         self._pending_auto = False
         self._last_auto_signature = None
+        self.var_question.set("")
         # Ignore a response that is already in flight so it cannot repopulate
         # the pages after the user pressed Clear.
         if self._busy:
             self._current_request_id = None
             self._busy = False
+            self._current_request_info = None
         self._set_status("已清空 AI 输出", MUTED)
         self._render_display()
+
+    def _on_send_question(self, event=None):
+        """Ask a follow-up question inside the currently displayed page."""
+        if self._busy:
+            self._set_status("已有请求进行中，请稍候…", WARNING)
+            return "break"
+        if not self.pages or not (0 <= self._page_index < len(self.pages)):
+            self._set_status(
+                "还没有可提问的 AI 页面，请先分析当前局面或总结全局", MUTED
+            )
+            return "break"
+        page = self.pages[self._page_index]
+        if page.get("error"):
+            self._set_status("当前页是请求错误信息，无法继续提问", WARNING)
+            return "break"
+        question = self.var_question.get().strip()
+        if not question:
+            self._set_status("请输入要问 AI 的问题", MUTED)
+            return "break"
+        self._config_touched = True
+        missing = self._missing_config_message()
+        if missing:
+            self._set_status(missing, WARNING)
+            return "break"
+        history = page.get("messages") or []
+        if not history:
+            self._set_status("当前页没有可继续的对话上下文", WARNING)
+            return "break"
+        messages = build_followup_messages(history, question)
+        # Clear the input while the request is in flight; restore it on error.
+        self.var_question.set("")
+        if not self._start_request(
+            "followup",
+            messages,
+            {"question": question},
+            page_index=self._page_index,
+        ):
+            if not self.var_question.get().strip():
+                self.var_question.set(question)
+        return "break"
 
     # ------------------------------------------------------------------
     # Requesting
@@ -641,7 +740,11 @@ class LLMPanel(tk.Toplevel):
         self._start_request("summary", messages, meta)
 
     def _start_request(
-        self, kind: str, messages: list[dict[str, str]], meta: Dict[str, Any]
+        self,
+        kind: str,
+        messages: list[dict[str, str]],
+        meta: Dict[str, Any],
+        page_index: Optional[int] = None,
     ) -> bool:
         missing = self._missing_config_message()
         if missing:
@@ -653,21 +756,28 @@ class LLMPanel(tk.Toplevel):
         request_id = self._request_seq
         self._busy = True
         self._current_request_id = request_id
-        self._set_status(
-            "正在请求全局总结…" if kind == "summary" else "正在请求当前局面点评…",
-            ACCENT,
-        )
+        self._current_request_info = {
+            "kind": kind,
+            "messages": [dict(message) for message in messages],
+            "meta": dict(meta),
+            "page_index": page_index,
+        }
+        if kind == "summary":
+            status_text = "正在请求全局总结…"
+        elif kind == "followup":
+            status_text = "正在请求 AI 回答…"
+        else:
+            status_text = "正在请求当前局面点评…"
+        self._set_status(status_text, ACCENT)
         worker = threading.Thread(
             target=self._request_worker,
             args=(
                 request_id,
-                kind,
                 messages,
                 base,
                 key,
                 model,
                 proxy,
-                meta,
                 disable_thinking,
             ),
             daemon=True,
@@ -678,13 +788,11 @@ class LLMPanel(tk.Toplevel):
     def _request_worker(
         self,
         request_id: int,
-        kind: str,
         messages: list[dict[str, str]],
         base: str,
         key: str,
         model: str,
         proxy: str,
-        meta: Dict[str, Any],
         disable_thinking: bool,
     ) -> None:
         try:
@@ -696,11 +804,11 @@ class LLMPanel(tk.Toplevel):
                 proxy=proxy or None,
                 disable_thinking=disable_thinking,
             )
-            self._queue.put(("ok", request_id, kind, content, "", meta))
+            self._queue.put(("ok", request_id, content, ""))
         except LLMError as exc:
-            self._queue.put(("error", request_id, kind, "", str(exc), meta))
+            self._queue.put(("error", request_id, "", str(exc)))
         except Exception as exc:
-            self._queue.put(("error", request_id, kind, "", f"请求失败：{exc}", meta))
+            self._queue.put(("error", request_id, "", f"请求失败：{exc}"))
 
     def _poll_results(self) -> None:
         try:
@@ -718,17 +826,54 @@ class LLMPanel(tk.Toplevel):
             pass
 
     def _handle_result(self, item: tuple) -> None:
-        status, request_id, kind, content, error, meta = item
+        status, request_id, content, error = item
         if request_id != self._current_request_id:
             return
+        info = self._current_request_info or {}
         self._busy = False
         self._current_request_id = None
-        if status == "ok":
-            self._add_page(kind, content, meta)
-            self._set_status("点评已更新" if kind == "position" else "全局总结已更新", ACCENT)
+        self._current_request_info = None
+        kind = info.get("kind", "position")
+        meta = info.get("meta", {})
+        messages = info.get("messages", [])
+
+        if kind == "followup":
+            page_index = info.get("page_index")
+            question = meta.get("question", "")
+            if status == "ok":
+                if isinstance(page_index, int) and 0 <= page_index < len(self.pages):
+                    page = self.pages[page_index]
+                    if page.get("error"):
+                        self._set_status("当前页是错误信息，回答未写入", WARNING)
+                    else:
+                        page.setdefault("turns", []).append(
+                            {"question": question, "answer": content}
+                        )
+                        history = page.setdefault("messages", [])
+                        history.append({"role": "user", "content": question})
+                        history.append({"role": "assistant", "content": content})
+                        if page_index == self._page_index:
+                            self._render_display(scroll_to_bottom=True)
+                        self._set_status("AI 回答已更新", ACCENT)
+                else:
+                    self._set_status("原页面已被清空，回答已忽略", MUTED)
+            else:
+                if not self.var_question.get().strip():
+                    self.var_question.set(question)
+                short_error = " ".join(str(error).split())
+                if len(short_error) > 140:
+                    short_error = short_error[:137] + "..."
+                self._set_status(f"AI 回答失败：{short_error}", WARNING)
         else:
-            self._add_page(kind, error, meta, error=True)
-            self._set_status("请求失败，详情见当前页", WARNING)
+            if status == "ok":
+                self._add_page(kind, content, meta, messages=messages)
+                self._set_status(
+                    "点评已更新" if kind == "position" else "全局总结已更新",
+                    ACCENT,
+                )
+            else:
+                self._add_page(kind, error, meta, error=True, messages=messages)
+                self._set_status("请求失败，详情见当前页", WARNING)
         if self._pending_auto and self.is_visible() and self.var_auto.get():
             self._pending_auto = False
             try:

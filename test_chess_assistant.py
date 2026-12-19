@@ -17,6 +17,7 @@ from core.game_record import (
     format_move_lines,
 )
 from core.llm_assist import (
+    build_followup_messages,
     build_position_messages,
     build_summary_messages,
     chat_completion,
@@ -333,6 +334,21 @@ class TestLLMPrompts(unittest.TestCase):
         self.assertIn("开局阶段", user)
         self.assertIn("中局阶段", user)
         self.assertIn("残局阶段", user)
+
+    def test_followup_messages_append_question_to_a_copy_of_one_page(self):
+        history = [
+            {"role": "system", "content": "coach"},
+            {"role": "user", "content": "position"},
+            {"role": "assistant", "content": "analysis"},
+        ]
+        result = build_followup_messages(history, "为什么推荐这步？")
+        self.assertEqual(len(history), 3)
+        self.assertEqual(len(result), 4)
+        self.assertEqual(result[:3], history)
+        self.assertEqual(
+            result[-1], {"role": "user", "content": "为什么推荐这步？"}
+        )
+        self.assertIsNot(result[0], history[0])
 
     def test_chat_completions_url(self):
         self.assertEqual(
