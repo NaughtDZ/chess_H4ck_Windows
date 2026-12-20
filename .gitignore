@@ -185,3 +185,7 @@ stockfish-windows-x86-64-avx2.exe
 
 # Generated release archives (uploaded to GitHub Releases, not committed)
 release/
+
+# Local AI API settings (may contain an API key)
+.config.ini
+.config.ini.tmp

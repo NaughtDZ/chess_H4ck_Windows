@@ -4,8 +4,10 @@ Unit and integration tests for Chess Assistant modules.
 import os
 import sys
 import json
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import chess
 
@@ -23,6 +25,7 @@ from core.llm_assist import (
     chat_completion,
     chat_completions_url,
 )
+from core.llm_config import get_llm_config_path, load_llm_config, save_llm_config
 from ui.markdown_render import parse_inline, parse_markdown
 from core.engine import (
     EngineWorker,
@@ -275,6 +278,44 @@ class TestMarkdownParsing(unittest.TestCase):
         link = next(s for s in spans if s.url == "https://example.com")
         self.assertIn("link", link.tags)
         self.assertEqual(link.text, "官网")
+
+
+class TestLLMConfig(unittest.TestCase):
+    def test_missing_file_returns_defaults(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = get_llm_config_path(temp_dir)
+            self.assertEqual(path.name, ".config.ini")
+            self.assertFalse(path.exists())
+            loaded = load_llm_config(path)
+            self.assertEqual(loaded["base_url"], "https://api.openai.com/v1")
+            self.assertEqual(loaded["model"], "gpt-4o-mini")
+            self.assertEqual(loaded["api_key"], "")
+            self.assertTrue(loaded["auto"])
+            self.assertFalse(loaded["disable_thinking"])
+
+    def test_roundtrip_preserves_api_settings_without_real_user_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = get_llm_config_path(temp_dir)
+            values = {
+                "base_url": "https://example.test/v1",
+                "api_key": "sk-local%test-value",
+                "model": "test-model",
+                "proxy": "http://127.0.0.1:2333",
+                "disable_thinking": True,
+                "auto": False,
+            }
+            save_llm_config(path, values)
+            self.assertTrue(path.exists())
+            self.assertFalse(Path(str(path) + ".tmp").exists())
+            loaded = load_llm_config(path)
+            self.assertEqual(loaded["base_url"], values["base_url"])
+            self.assertEqual(loaded["api_key"], values["api_key"])
+            self.assertEqual(loaded["model"], values["model"])
+            self.assertEqual(loaded["proxy"], values["proxy"])
+            self.assertTrue(loaded["disable_thinking"])
+            self.assertFalse(loaded["auto"])
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("[llm]", text)
 
 
 class TestLLMPrompts(unittest.TestCase):

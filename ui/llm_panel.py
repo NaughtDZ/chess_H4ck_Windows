@@ -14,6 +14,12 @@ from core.llm_assist import (
     build_summary_messages,
     chat_completion,
 )
+from core.llm_config import (
+    DEFAULTS,
+    get_llm_config_path,
+    load_llm_config,
+    save_llm_config,
+)
 from ui.markdown_render import configure_markdown_tags, render_markdown
 
 
@@ -33,7 +39,7 @@ PLACEHOLDER_TEXT = """## 暂无 AI 输出
 - AI 回复中的 Markdown（标题、粗体、列表、表格、代码块等）会自动渲染。
 - 在下方「问 AI」输入问题并发送，提问与回答会保留在当前页；同一页的问答会作为上下文，不同页之间互不影响。
 - 勾选「关闭思考」后，请求体会附加 `reasoning_effort: "none"`（需要服务端支持）。
-- API Key 只保存在本次运行内存中。
+- API 配置自动保存到程序目录下的 `.config.ini`（API Key 为明文，请注意本机安全）。
 """
 
 
@@ -77,24 +83,51 @@ class LLMPanel(tk.Toplevel):
         self._current_request_info: Optional[Dict[str, Any]] = None
         self._pending_auto = False
         self._last_auto_signature: Optional[tuple] = None
-        self._config_touched = False
+        self._save_job: Optional[str] = None
+        self._config_path = get_llm_config_path()
+        try:
+            loaded_config = load_llm_config(self._config_path)
+        except Exception:
+            loaded_config = dict(DEFAULTS)
+        self._config_touched = (
+            self._config_path.exists()
+            and bool(str(loaded_config.get("base_url", "")).strip())
+            and bool(str(loaded_config.get("model", "")).strip())
+        )
 
         # Each successful (or failed) AI output is one page.
         self.pages: List[Dict[str, Any]] = []
         self._page_index = -1
 
-        self.var_base_url = tk.StringVar(value="https://api.openai.com/v1")
-        self.var_api_key = tk.StringVar(value="")
-        self.var_model = tk.StringVar(value="gpt-4o-mini")
-        self.var_proxy = tk.StringVar(value="")
-        self.var_auto = tk.BooleanVar(value=True)
-        self.var_disable_thinking = tk.BooleanVar(value=False)
+        self.var_base_url = tk.StringVar(
+            value=str(loaded_config.get("base_url", DEFAULTS["base_url"]))
+        )
+        self.var_api_key = tk.StringVar(
+            value=str(loaded_config.get("api_key", DEFAULTS["api_key"]))
+        )
+        self.var_model = tk.StringVar(
+            value=str(loaded_config.get("model", DEFAULTS["model"]))
+        )
+        self.var_proxy = tk.StringVar(
+            value=str(loaded_config.get("proxy", DEFAULTS["proxy"]))
+        )
+        self.var_auto = tk.BooleanVar(value=bool(loaded_config.get("auto", True)))
+        self.var_disable_thinking = tk.BooleanVar(
+            value=bool(loaded_config.get("disable_thinking", False))
+        )
         self.var_question = tk.StringVar(value="")
         self.var_status = tk.StringVar(value="就绪：请先填写并核对 API 配置")
         self.var_page_info = tk.StringVar(value="0 / 0")
 
         self._build_ui()
-        for var in (self.var_base_url, self.var_api_key, self.var_model, self.var_proxy):
+        for var in (
+            self.var_base_url,
+            self.var_api_key,
+            self.var_model,
+            self.var_proxy,
+            self.var_auto,
+            self.var_disable_thinking,
+        ):
             var.trace_add("write", self._on_config_changed)
         self.withdraw()
         self._poll_results()
@@ -132,7 +165,7 @@ class LLMPanel(tk.Toplevel):
 
         tk.Label(
             self,
-            text="OpenAI 兼容 API · 悬浮窗默认关闭 · 配置仅保存在本次运行",
+            text="OpenAI 兼容 API · 配置自动保存到程序目录 .config.ini",
             font=("Segoe UI", 8),
             fg=MUTED,
             bg=BG,
@@ -401,6 +434,7 @@ class LLMPanel(tk.Toplevel):
             self.withdraw()
         except tk.TclError:
             pass
+        self.save_config()
         if self.on_visibility_change:
             self.on_visibility_change(False)
 
@@ -440,6 +474,46 @@ class LLMPanel(tk.Toplevel):
 
     def _on_config_changed(self, *_args) -> None:
         self._config_touched = True
+        self._schedule_save_config()
+
+    def _schedule_save_config(self) -> None:
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except Exception:
+                pass
+        try:
+            self._save_job = self.after(400, self._save_config)
+        except tk.TclError:
+            self._save_job = None
+
+    def _save_config(self) -> bool:
+        self._save_job = None
+        data = {
+            "base_url": self.var_base_url.get(),
+            "api_key": self.var_api_key.get(),
+            "model": self.var_model.get(),
+            "proxy": self.var_proxy.get(),
+            "disable_thinking": bool(self.var_disable_thinking.get()),
+            "auto": bool(self.var_auto.get()),
+        }
+        try:
+            save_llm_config(self._config_path, data)
+        except Exception as exc:
+            print(f"[LLM] config save failed: {exc}")
+            self._set_status("配置保存失败，请检查程序目录写权限", WARNING)
+            return False
+        return True
+
+    def save_config(self) -> bool:
+        """Flush pending edits immediately (called on hide / app exit)."""
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except Exception:
+                pass
+            self._save_job = None
+        return self._save_config()
 
     def _missing_config_message(self) -> Optional[str]:
         base, _key, model, _proxy = self._settings()

@@ -272,6 +272,12 @@ class ChessOverlayApp(tk.Tk):
         if self._shortcut_blocked(event):
             return
         print("[App] Exiting application...")
+        panel = getattr(self, "llm_panel", None)
+        if panel is not None:
+            try:
+                panel.save_config()
+            except Exception as exc:
+                print(f"[App] LLM config save error: {exc}")
         self.engine_worker.stop()
         self.destroy()
         sys.exit(0)
