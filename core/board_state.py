@@ -124,9 +124,15 @@ class BoardState:
 
     def set_piece(self, file_idx: int, rank_idx: int, piece_symbol: Optional[str]) -> None:
         """Set piece symbol at (file, rank) in sandbox mode."""
+        if self.grid.get((file_idx, rank_idx)) == piece_symbol:
+            return
         self.save_state()
         self.grid[(file_idx, rank_idx)] = piece_symbol
         self._sync_board_from_grid()
+        # Free editing is not part of a normal game record.  Keep the prior
+        # record in the undo snapshot, but drop the stale score once the
+        # sandbox position no longer matches the played game.
+        self.move_history.clear()
 
     def move_piece(
         self,
@@ -214,7 +220,12 @@ class BoardState:
             self.turn = not self.turn
 
         self._sync_board_from_grid()
-        self.move_history.append(record)
+        if self.sandbox_mode:
+            # A free sandbox move makes the played-game record meaningless.
+            # The pre-move snapshot in save_state() lets undo restore it.
+            self.move_history.clear()
+        else:
+            self.move_history.append(record)
         return True
 
     def toggle_turn(self) -> chess.Color:
@@ -263,22 +274,23 @@ class BoardState:
         """Undo last move / restore previous state."""
         if not self.history:
             return False
+        try:
+            restored_board = chess.Board(self.history[-1])
+        except Exception:
+            return False
         current_fen = self.get_fen()
         self.redo_stack.append(current_fen)
-        last_fen = self.history.pop()
+        self.history.pop()
         last_moves = (
             self._history_move_snapshots.pop()
             if self._history_move_snapshots
             else []
         )
-        try:
-            self._board = chess.Board(last_fen)
-            self.turn = self._board.turn
-            self._sync_grid_from_board()
-            self.move_history = copy.deepcopy(last_moves)
-            return True
-        except Exception:
-            return False
+        self._board = restored_board
+        self.turn = self._board.turn
+        self._sync_grid_from_board()
+        self.move_history = copy.deepcopy(last_moves)
+        return True
 
     def get_move_history(self) -> List[MoveRecord]:
         """Return a read-only-style copy of the current game record."""

@@ -197,6 +197,32 @@ class TestBoardState(unittest.TestCase):
         self.assertIn("2. Nf3", text)
         self.assertIn("当前 FEN:", text)
 
+    def test_sandbox_edits_clear_game_record_but_undo_restores_it(self):
+        self.bs.move_piece((4, 1), (4, 3), next_turn=chess.BLACK)
+        self.assertEqual([r.san for r in self.bs.get_move_history()], ["e4"])
+        self.bs.toggle_sandbox()
+
+        # A free sandbox move must not be exported as part of the game.
+        self.assertTrue(self.bs.move_piece((1, 1), (1, 3)))
+        self.assertEqual(self.bs.get_move_history(), [])
+        self.assertTrue(self.bs.undo())
+        self.assertEqual([r.san for r in self.bs.get_move_history()], ["e4"])
+        self.assertEqual(self.bs.get_piece(1, 1), 'P')
+
+        # Right-click deletion through set_piece also invalidates the record.
+        self.bs.set_piece(0, 0, None)
+        self.assertIsNone(self.bs.get_piece(0, 0))
+        self.assertEqual(self.bs.get_move_history(), [])
+        self.assertTrue(self.bs.undo())
+        self.assertEqual(self.bs.get_piece(0, 0), 'R')
+        self.assertEqual([r.san for r in self.bs.get_move_history()], ["e4"])
+
+    def test_undo_with_corrupt_history_entry_keeps_state(self):
+        self.bs.history.append("not-a-fen")
+        self.assertFalse(self.bs.undo())
+        self.assertEqual(len(self.bs.history), 1)
+        self.assertEqual(self.bs.get_piece(4, 1), 'P')
+
     def test_toggle_bottom_color(self):
         self.assertEqual(self.bs.bottom_color, chess.WHITE)
         self.assertTrue(self.bs.is_bottom_turn())

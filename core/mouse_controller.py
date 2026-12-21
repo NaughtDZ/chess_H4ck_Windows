@@ -83,15 +83,20 @@ class MouseController:
             print(f"[MouseController] Invalid square coordinates: {from_sq} -> {to_sq}")
             return
 
+        # Claim the guard before spawning the thread: two rapid presses of the
+        # AI-move shortcut must not spawn two overlapping click sequences.
+        self._is_executing = True
+
         def _worker():
-            self._is_executing = True
+            orig_style = None
+            style_modified = False
             try:
-                orig_style = None
                 # Set window style to click-through
                 if self._user32 and hwnd:
                     try:
                         orig_style = self._user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
                         self._user32.SetWindowLongW(hwnd, GWL_EXSTYLE, orig_style | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+                        style_modified = True
                         time.sleep(0.02)
                     except Exception as e:
                         print(f"[MouseController] Transparency error: {e}")
@@ -104,20 +109,23 @@ class MouseController:
                 win32_click(to_coords[0], to_coords[1])
                 time.sleep(0.04)
 
-                # Restore original window style
-                if self._user32 and hwnd and orig_style is not None:
-                    try:
-                        self._user32.SetWindowLongW(hwnd, GWL_EXSTYLE, orig_style)
-                    except Exception as e:
-                        print(f"[MouseController] Restore style error: {e}")
-
                 if on_complete_callback:
                     on_complete_callback(from_sq, to_sq)
 
             except Exception as e:
                 print(f"[MouseController] Automation error: {e}")
             finally:
+                # Restore the original window style even if a click failed.
+                if self._user32 and hwnd and style_modified and orig_style is not None:
+                    try:
+                        self._user32.SetWindowLongW(hwnd, GWL_EXSTYLE, orig_style)
+                    except Exception as e:
+                        print(f"[MouseController] Restore style error: {e}")
                 self._is_executing = False
 
         thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            self._is_executing = False
+            raise

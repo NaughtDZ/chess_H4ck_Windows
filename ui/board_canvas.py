@@ -27,6 +27,7 @@ class BoardCanvas(tk.Canvas):
         board_state: BoardState,
         on_move_callback: Callable[[Tuple[int, int], Tuple[int, int]], None],
         on_selection_change: Optional[Callable[[Optional[Tuple[int, int]]], None]] = None,
+        on_board_edit: Optional[Callable[[Tuple[int, int]], None]] = None,
     ):
         super().__init__(
             parent,
@@ -37,6 +38,7 @@ class BoardCanvas(tk.Canvas):
         self.board_state = board_state
         self.on_move_callback = on_move_callback
         self.on_selection_change = on_selection_change
+        self.on_board_edit = on_board_edit
 
         # Visual state
         self.flipped: bool = False
@@ -718,7 +720,7 @@ class BoardCanvas(tk.Canvas):
         if not self.board_state.sandbox_mode:
             return
         sq = self.get_square_from_pixel(event.x, event.y)
-        if sq:
+        if sq and self.board_state.get_piece(*sq) is not None:
             self.board_state.set_piece(sq[0], sq[1], None)
             selection_changed = self.selected_square == sq
             if selection_changed:
@@ -728,3 +730,5 @@ class BoardCanvas(tk.Canvas):
             self.redraw()
             if selection_changed:
                 self._notify_selection()
+            if self.on_board_edit:
+                self.on_board_edit(sq)

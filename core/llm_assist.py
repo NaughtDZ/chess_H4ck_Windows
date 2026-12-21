@@ -184,7 +184,7 @@ def chat_completion(
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "ChessAssistant/2.8",
+        "User-Agent": "ChessAssistant/2.8.1",
     }
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"

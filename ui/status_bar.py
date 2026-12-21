@@ -245,6 +245,7 @@ class StatusBar(tk.Frame):
             fg=config.COLOR_STATUS_MUTED,
             bg=config.COLOR_STATUS_BG,
         ).pack(side=tk.LEFT, padx=(0, 3))
+        self._vcmd_ai_elo = (self.register(self._validate_ai_elo_input), "%P")
         self.entry_ai_elo = tk.Entry(
             strength_row,
             textvariable=self.var_ai_elo,
@@ -257,6 +258,8 @@ class StatusBar(tk.Frame):
             relief="flat",
             highlightthickness=0,
             bd=0,
+            validate="key",
+            validatecommand=self._vcmd_ai_elo,
         )
         self.entry_ai_elo.pack(side=tk.LEFT, padx=(0, 4))
         self.entry_ai_elo.bind("<Return>", self._on_ai_strength_apply_event)
@@ -489,6 +492,17 @@ class StatusBar(tk.Frame):
             return None
         return value
 
+    @staticmethod
+    def _validate_ai_elo_input(proposed: str) -> bool:
+        """Allow only an empty field or 1-5 ASCII digits while typing ELO."""
+        if proposed == "":
+            return True
+        return (
+            len(proposed) <= 5
+            and proposed.isascii()
+            and proposed.isdigit()
+        )
+
     def _on_ai_strength_apply_event(self, event=None):
         self._on_ai_strength_apply()
         return "break"
@@ -502,6 +516,14 @@ class StatusBar(tk.Frame):
             return
         self.var_ai_elo.set(str(elo))
         self._apply_ai_strength(elo)
+        self._release_focus_to_overlay()
+
+    def _release_focus_to_overlay(self) -> None:
+        """Return keyboard focus from the ELO field to the main overlay."""
+        try:
+            self.winfo_toplevel().focus_set()
+        except tk.TclError:
+            pass
 
     def _on_ai_unlimited_toggle(self) -> None:
         unlimited = bool(self.var_ai_unlimited.get())

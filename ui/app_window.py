@@ -99,6 +99,7 @@ class ChessOverlayApp(tk.Tk):
         self._analysis_cache: Optional[tuple] = None
         # Created lazily by the AI点评 button; hidden by default.
         self.llm_panel = None
+        self._shortcut_override = False
 
         # Build UI Components
         self.status_bar = StatusBar(
@@ -121,6 +122,7 @@ class ChessOverlayApp(tk.Tk):
             self.board_state,
             on_move_callback=self._on_user_move,
             on_selection_change=self._on_selection_change,
+            on_board_edit=self._on_sandbox_board_edited,
         )
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self._sync_sandbox_switches_to_canvas(redraw=False)
@@ -130,6 +132,7 @@ class ChessOverlayApp(tk.Tk):
 
         # Keyboard Bindings
         self._bind_shortcuts()
+        self._bind_input_focus_handling()
 
         # Start Stockfish Engine
         engine_ok = self.engine_worker.start()
@@ -249,6 +252,8 @@ class ChessOverlayApp(tk.Tk):
 
     def _shortcut_blocked(self, event=None) -> bool:
         """Do not steal keys while typing in the ELO entry or the LLM panel."""
+        if getattr(self, "_shortcut_override", False):
+            return False
         try:
             widget = self.focus_get()
         except Exception:
@@ -266,6 +271,75 @@ class ChessOverlayApp(tk.Tk):
         except Exception:
             return False
         return False
+
+    def _bind_input_focus_handling(self) -> None:
+        """Let global shortcut keys work even while the ELO entry has focus."""
+        elo_entry = self.status_bar.entry_ai_elo
+        elo_entry.bind("<KeyPress>", self._on_elo_entry_keypress, add="+")
+        # Clicking anywhere outside an input in the main overlay releases the
+        # keyboard focus so subsequent shortcuts no longer go into the old
+        # entry.  Clicks inside the LLM panel are deliberately excluded.
+        self.bind_all("<Button-1>", self._on_global_main_click, add="+")
+        self.bind_all("<Button-3>", self._on_global_main_click, add="+")
+
+    def _on_elo_entry_keypress(self, event):
+        """Route shortcut keys pressed in the ELO field to the overlay."""
+        if event.state & 0x4 or event.state & 0x8:  # Control / Alt shortcuts
+            return None
+        key = event.keysym.lower()
+        handlers = {
+            "r": self._on_key_reset,
+            "m": self._on_key_sandbox,
+            "t": self._on_key_toggle_turn,
+            "f": self._on_key_flip_board,
+        }
+        handler = handlers.get(key)
+        if handler is not None:
+            return self._run_shortcut_from_input(handler, event)
+        if key == "escape":
+            self.focus_set()
+            return "break"
+        return None
+
+    def _run_shortcut_from_input(self, handler, event=None):
+        """Execute a shortcut explicitly requested from the ELO entry."""
+        try:
+            self.focus_set()
+        except tk.TclError:
+            pass
+        previous = getattr(self, "_shortcut_override", False)
+        self._shortcut_override = True
+        try:
+            handler(event)
+        finally:
+            self._shortcut_override = previous
+        return "break"
+
+    def _on_global_main_click(self, event) -> None:
+        """Release stale text-entry focus when clicking elsewhere in the main window."""
+        try:
+            widget = event.widget
+            if widget is None or widget.winfo_toplevel() is not self:
+                return
+            if widget.winfo_class() in {
+                "Entry", "TEntry", "Text", "Spinbox", "TSpinbox"
+            }:
+                return
+            current = self.focus_get()
+            if current is None:
+                return
+            try:
+                if (
+                    current.winfo_toplevel() is self
+                    and current.winfo_class()
+                    not in {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox"}
+                ):
+                    return
+            except Exception:
+                pass
+            self.focus_set()
+        except Exception:
+            pass
 
     def _on_key_esc(self, event=None) -> None:
         """Exit application cleanly."""
@@ -674,6 +748,19 @@ class ChessOverlayApp(tk.Tk):
         self._render_analysis_ui()
         # Refresh the selected piece's gain request (or the off-layer hint).
         self._on_selection_change(self.canvas.selected_square)
+
+    def _on_sandbox_board_edited(self, square) -> None:
+        """Right-click deletion in sandbox changed the position."""
+        try:
+            sq_name = BoardState.coords_to_algebraic(*square)
+            self.status_bar.show_key_action("删除", f"已移除 {sq_name}")
+        except Exception:
+            pass
+        self.canvas.clear_ai_recommendation()
+        self._trigger_analysis()
+        if self.canvas.selected_square is not None:
+            # A different selected piece may still have stale gain scores.
+            self._on_selection_change(self.canvas.selected_square)
 
     def _on_sandbox_turn_change(self, is_white: bool) -> None:
         """Sandbox radio: explicitly choose which side is to move."""
