@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional
 import config
 from core.llm_assist import (
     LLMError,
+    LLMStopped,
     build_followup_messages,
     build_position_messages,
     build_summary_messages,
@@ -36,6 +37,7 @@ PLACEHOLDER_TEXT = """## 暂无 AI 输出
 - 填写并修改 API 配置后，自动点评会在新的 Stockfish 分析到达时生成一页点评。
 - 也可点「分析当前局面」手动请求；对局结束后点「总结全局棋谱」做完整复盘。
 - 每次 AI 输出占用一页，用下方「◀ 上页」「下页 ▶」翻页；「清空」会删除所有页。
+- AI 回复以流式输出实时显示；生成过程中可点「停止」结束本次请求（已收到的内容会保留）。
 - AI 回复中的 Markdown（标题、粗体、列表、表格、代码块等）会自动渲染。
 - 在下方「问 AI」输入问题并发送，提问与回答会保留在当前页；同一页的问答会作为上下文，不同页之间互不影响。
 - 勾选「关闭思考」后，请求体会附加 `reasoning_effort: "none"`（需要服务端支持）。
@@ -248,6 +250,12 @@ class LLMPanel(tk.Toplevel):
             font=("Microsoft YaHei UI", 9, "bold"),
             spacing1=3,
         )
+        self.txt.tag_configure(
+            "stream_hint",
+            foreground=MUTED,
+            font=("Microsoft YaHei UI", 9),
+            spacing1=2,
+        )
 
         ask = tk.Frame(self, bg=BG)
         ask.pack(fill=tk.X, padx=12, pady=(0, 4))
@@ -292,6 +300,9 @@ class LLMPanel(tk.Toplevel):
         self.btn_next.pack(side=tk.LEFT)
         self.btn_clear = self._make_button(nav, "清空", self._clear_pages)
         self.btn_clear.pack(side=tk.RIGHT)
+        self.btn_stop = self._make_button(nav, "停止", self._stop_request)
+        self.btn_stop.configure(activebackground="#7f1d1d")
+        self.btn_stop.pack(side=tk.RIGHT, padx=(0, 6))
 
         self._render_display()
 
@@ -389,6 +400,10 @@ class LLMPanel(tk.Toplevel):
         self.reposition_left_of_main()
         self.deiconify()
         self.lift()
+        try:
+            self._render_display(scroll_to_bottom=self._busy)
+        except tk.TclError:
+            pass
         try:
             self.attributes("-topmost", True)
         except tk.TclError:
@@ -552,9 +567,16 @@ class LLMPanel(tk.Toplevel):
                     self._page_index = len(self.pages) - 1
                 page = self.pages[self._page_index]
                 self.var_page_info.set(f"{self._page_index + 1} / {len(self.pages)}")
+                suffix = ""
+                if page.get("streaming"):
+                    suffix = " · 生成中…"
+                elif page.get("stopped"):
+                    suffix = " · 已停止"
+                elif page.get("error"):
+                    suffix = " · 请求失败"
                 self.txt.insert(
                     "end",
-                    f"第 {self._page_index + 1}/{len(self.pages)} 页 · {page['header']}\n",
+                    f"第 {self._page_index + 1}/{len(self.pages)} 页 · {page['header']}{suffix}\n",
                     ("page_header",),
                 )
                 if page.get("error"):
@@ -562,7 +584,16 @@ class LLMPanel(tk.Toplevel):
                         "end", (page.get("content") or "").strip() + "\n", ("page_error",)
                     )
                 else:
-                    render_markdown(self.txt, page.get("content") or "")
+                    page_content = page.get("content") or ""
+                    if page_content.strip():
+                        render_markdown(self.txt, page_content)
+                    if page.get("streaming"):
+                        if page_content.strip():
+                            self.txt.insert("end", "▍\n", ("stream_hint",))
+                        else:
+                            self.txt.insert(
+                                "end", "正在等待模型输出…\n", ("stream_hint",)
+                            )
                     for turn in page.get("turns", []):
                         self.txt.insert(
                             "end", "\n" + "─" * 42 + "\n", ("md_hr",)
@@ -570,7 +601,18 @@ class LLMPanel(tk.Toplevel):
                         self.txt.insert("end", "你：\n", ("turn_label",))
                         render_markdown(self.txt, turn.get("question", ""))
                         self.txt.insert("end", "AI：\n", ("turn_label",))
-                        render_markdown(self.txt, turn.get("answer", ""))
+                        answer = turn.get("answer") or ""
+                        if answer.strip():
+                            render_markdown(self.txt, answer)
+                        if turn.get("streaming"):
+                            if answer.strip():
+                                self.txt.insert("end", "▍\n", ("stream_hint",))
+                            else:
+                                self.txt.insert(
+                                    "end", "正在生成…\n", ("stream_hint",)
+                                )
+                        elif turn.get("stopped") and answer.strip():
+                            self.txt.insert("end", "（已停止）\n", ("stream_hint",))
             self.txt.configure(state="disabled")
             self.txt.yview_moveto(1.0 if scroll_to_bottom else 0.0)
         except tk.TclError:
@@ -588,6 +630,8 @@ class LLMPanel(tk.Toplevel):
                 state="normal" if has_pages and self._page_index < count - 1 else "disabled"
             )
             self.btn_clear.configure(state="normal" if has_pages else "disabled")
+            if hasattr(self, "btn_stop"):
+                self.btn_stop.configure(state="normal" if self._busy else "disabled")
             current_ok = (
                 has_pages
                 and 0 <= self._page_index < count
@@ -608,29 +652,55 @@ class LLMPanel(tk.Toplevel):
         error: bool = False,
         messages: Optional[List[Dict[str, str]]] = None,
     ) -> None:
-        if kind == "summary":
-            header = f"全局总结 · 共 {meta.get('move_count', 0)} 步"
-        else:
-            side = meta.get("side_to_move", "")
-            header = f"局面点评 · {meta.get('move_count', 0)} 步 · {side}走"
-        if error:
-            header += " · 请求失败"
         page_messages = [dict(message) for message in (messages or [])]
         if page_messages and not error:
             page_messages.append({"role": "assistant", "content": content})
         self.pages.append(
             {
                 "kind": kind,
-                "header": header,
+                "header": self._page_header_text(kind, meta),
                 "content": content,
                 "meta": meta,
                 "error": error,
                 "messages": page_messages,
                 "turns": [],
+                "streaming": False,
+                "stopped": False,
             }
         )
         self._page_index = len(self.pages) - 1
         self._render_display()
+
+    @staticmethod
+    def _page_header_text(kind: str, meta: Dict[str, Any]) -> str:
+        if kind == "summary":
+            return f"全局总结 · 共 {meta.get('move_count', 0)} 步"
+        side = meta.get("side_to_move", "")
+        return f"局面点评 · {meta.get('move_count', 0)} 步 · {side}走"
+
+    def _create_streaming_page(
+        self,
+        kind: str,
+        meta: Dict[str, Any],
+        messages: List[Dict[str, str]],
+        request_id: int,
+    ) -> int:
+        self.pages.append(
+            {
+                "kind": kind,
+                "header": self._page_header_text(kind, meta),
+                "content": "",
+                "meta": meta,
+                "error": False,
+                "messages": [dict(message) for message in messages],
+                "turns": [],
+                "streaming": True,
+                "stopped": False,
+                "request_id": request_id,
+            }
+        )
+        self._page_index = len(self.pages) - 1
+        return self._page_index
 
     def _show_prev_page(self) -> None:
         if self._page_index > 0:
@@ -643,6 +713,10 @@ class LLMPanel(tk.Toplevel):
             self._render_display()
 
     def _clear_pages(self) -> None:
+        info = self._current_request_info or {}
+        stop_event = info.get("stop_event")
+        if stop_event is not None:
+            stop_event.set()
         self.pages.clear()
         self._page_index = -1
         self._pending_auto = False
@@ -650,10 +724,9 @@ class LLMPanel(tk.Toplevel):
         self.var_question.set("")
         # Ignore a response that is already in flight so it cannot repopulate
         # the pages after the user pressed Clear.
-        if self._busy:
-            self._current_request_id = None
-            self._busy = False
-            self._current_request_info = None
+        self._current_request_id = None
+        self._busy = False
+        self._current_request_info = None
         self._set_status("已清空 AI 输出", MUTED)
         self._render_display()
 
@@ -813,6 +886,74 @@ class LLMPanel(tk.Toplevel):
         }
         self._start_request("summary", messages, meta)
 
+    def _stop_request(self) -> None:
+        """Stop the in-flight generation immediately (best effort at socket level)."""
+        if not self._busy:
+            return
+        info = self._current_request_info or {}
+        stop_event = info.get("stop_event")
+        if stop_event is not None:
+            stop_event.set()
+        self._busy = False
+        self._current_request_id = None
+        self._current_request_info = None
+        self._pending_auto = False
+        restored_question = self._finalize_stopped(info)
+        self._set_status(
+            "已手动停止，问题已保留" if restored_question else "已手动停止生成",
+            MUTED,
+        )
+        self._update_nav_buttons()
+        self._render_display(scroll_to_bottom=True)
+
+    def _finalize_stopped(self, info: Dict[str, Any]) -> bool:
+        """Keep the partial output of a page/turn after pressing Stop."""
+        kind = info.get("kind", "position")
+        page_index = info.get("page_index")
+        page = (
+            self.pages[page_index]
+            if isinstance(page_index, int) and 0 <= page_index < len(self.pages)
+            else None
+        )
+        restored_question = False
+        if kind == "followup":
+            if page is None:
+                return False
+            turn_index = info.get("turn_index")
+            turns = page.get("turns", [])
+            if not isinstance(turn_index, int) or not (0 <= turn_index < len(turns)):
+                return False
+            turn = turns[turn_index]
+            partial = (turn.get("answer") or "").strip()
+            turn["streaming"] = False
+            if partial:
+                turn["stopped"] = True
+                page.setdefault("messages", []).extend(
+                    [
+                        {"role": "user", "content": info.get("meta", {}).get("question", "")},
+                        {"role": "assistant", "content": partial},
+                    ]
+                )
+            else:
+                turns.pop(turn_index)
+                question = info.get("meta", {}).get("question", "")
+                if not self.var_question.get().strip():
+                    self.var_question.set(question)
+                restored_question = True
+        else:
+            if page is None or not page.get("streaming"):
+                return False
+            page["streaming"] = False
+            page["stopped"] = True
+            partial = (page.get("content") or "").strip()
+            if partial:
+                page.setdefault("messages", []).append(
+                    {"role": "assistant", "content": partial}
+                )
+            else:
+                page["content"] = "（已手动停止，未收到内容）"
+        return restored_question
+
     def _start_request(
         self,
         kind: str,
@@ -828,14 +969,40 @@ class LLMPanel(tk.Toplevel):
         disable_thinking = bool(self.var_disable_thinking.get())
         self._request_seq += 1
         request_id = self._request_seq
-        self._busy = True
-        self._current_request_id = request_id
-        self._current_request_info = {
+        stop_event = threading.Event()
+        info: Dict[str, Any] = {
             "kind": kind,
             "messages": [dict(message) for message in messages],
             "meta": dict(meta),
             "page_index": page_index,
+            "stop_event": stop_event,
+            "request_id": request_id,
         }
+        if kind == "followup":
+            if not (
+                isinstance(page_index, int)
+                and 0 <= page_index < len(self.pages)
+            ):
+                self._set_status("原页面已被清空，无法继续提问", MUTED)
+                return False
+            page = self.pages[page_index]
+            page.setdefault("turns", []).append(
+                {
+                    "question": meta.get("question", ""),
+                    "answer": "",
+                    "streaming": True,
+                    "stopped": False,
+                    "request_id": request_id,
+                }
+            )
+            info["turn_index"] = len(page["turns"]) - 1
+        else:
+            info["page_index"] = self._create_streaming_page(
+                kind, meta, messages, request_id
+            )
+        self._busy = True
+        self._current_request_id = request_id
+        self._current_request_info = info
         if kind == "summary":
             status_text = "正在请求全局总结…"
         elif kind == "followup":
@@ -843,6 +1010,8 @@ class LLMPanel(tk.Toplevel):
         else:
             status_text = "正在请求当前局面点评…"
         self._set_status(status_text, ACCENT)
+        self._update_nav_buttons()
+        self._render_display(scroll_to_bottom=(kind == "followup"))
         worker = threading.Thread(
             target=self._request_worker,
             args=(
@@ -853,6 +1022,7 @@ class LLMPanel(tk.Toplevel):
                 model,
                 proxy,
                 disable_thinking,
+                stop_event,
             ),
             daemon=True,
         )
@@ -868,7 +1038,12 @@ class LLMPanel(tk.Toplevel):
         model: str,
         proxy: str,
         disable_thinking: bool,
+        stop_event: threading.Event,
     ) -> None:
+        def on_chunk(text: str) -> None:
+            if text:
+                self._queue.put(("chunk", request_id, text))
+
         try:
             content = chat_completion(
                 base,
@@ -876,62 +1051,121 @@ class LLMPanel(tk.Toplevel):
                 model,
                 messages,
                 proxy=proxy or None,
+                timeout=None,
                 disable_thinking=disable_thinking,
+                stream=True,
+                on_chunk=on_chunk,
+                stop_event=stop_event,
             )
             self._queue.put(("ok", request_id, content, ""))
+        except LLMStopped:
+            return
         except LLMError as exc:
             self._queue.put(("error", request_id, "", str(exc)))
         except Exception as exc:
             self._queue.put(("error", request_id, "", f"请求失败：{exc}"))
 
     def _poll_results(self) -> None:
+        display_dirty = False
         try:
             while True:
                 try:
                     item = self._queue.get_nowait()
                 except queue.Empty:
                     break
-                self._handle_result(item)
+                if self._handle_event(item):
+                    display_dirty = True
         except Exception as exc:
             print(f"[LLM] result handling error: {exc}")
+        if display_dirty and self.is_visible():
+            try:
+                self._render_display(scroll_to_bottom=True)
+            except Exception as exc:
+                print(f"[LLM] streaming render error: {exc}")
         try:
-            self.after(100, self._poll_results)
+            self.after(60, self._poll_results)
         except tk.TclError:
             pass
 
-    def _handle_result(self, item: tuple) -> None:
-        status, request_id, content, error = item
+    def _handle_event(self, item: tuple) -> bool:
+        if not item or len(item) < 2:
+            return False
+        event = item[0]
+        request_id = item[1]
         if request_id != self._current_request_id:
-            return
+            return False
+        info = self._current_request_info or {}
+        if event == "chunk":
+            text = item[2] if len(item) > 2 else ""
+            if not text:
+                return False
+            page_index = info.get("page_index")
+            if not (
+                isinstance(page_index, int)
+                and 0 <= page_index < len(self.pages)
+            ):
+                return False
+            page = self.pages[page_index]
+            if info.get("kind") == "followup":
+                turn_index = info.get("turn_index")
+                turns = page.get("turns", [])
+                if not isinstance(turn_index, int) or not (0 <= turn_index < len(turns)):
+                    return False
+                turns[turn_index]["answer"] = (
+                    turns[turn_index].get("answer", "") + text
+                )
+            else:
+                page["content"] = (page.get("content") or "") + text
+            return page_index == self._page_index
+        if event in ("ok", "error"):
+            content = item[2] if len(item) > 2 else ""
+            error = item[3] if len(item) > 3 else ""
+            self._finish_request(event, content, error)
+            return True
+        return False
+
+    def _finish_request(self, status: str, content: str, error: str) -> None:
         info = self._current_request_info or {}
         self._busy = False
         self._current_request_id = None
         self._current_request_info = None
         kind = info.get("kind", "position")
         meta = info.get("meta", {})
-        messages = info.get("messages", [])
-
+        question = meta.get("question", "")
+        page_index = info.get("page_index")
+        page = (
+            self.pages[page_index]
+            if isinstance(page_index, int) and 0 <= page_index < len(self.pages)
+            else None
+        )
         if kind == "followup":
-            page_index = info.get("page_index")
-            question = meta.get("question", "")
             if status == "ok":
-                if isinstance(page_index, int) and 0 <= page_index < len(self.pages):
-                    page = self.pages[page_index]
-                    if page.get("error"):
-                        self._set_status("当前页是错误信息，回答未写入", WARNING)
-                    else:
-                        page.setdefault("turns", []).append(
-                            {"question": question, "answer": content}
-                        )
+                if page is not None:
+                    turn_index = info.get("turn_index")
+                    turns = page.get("turns", [])
+                    if isinstance(turn_index, int) and 0 <= turn_index < len(turns):
+                        turn = turns[turn_index]
+                        turn["answer"] = content
+                        turn["streaming"] = False
+                        turn["stopped"] = False
                         history = page.setdefault("messages", [])
                         history.append({"role": "user", "content": question})
                         history.append({"role": "assistant", "content": content})
-                        if page_index == self._page_index:
-                            self._render_display(scroll_to_bottom=True)
                         self._set_status("AI 回答已更新", ACCENT)
+                    else:
+                        self._set_status("原回答位置已失效，回答已忽略", MUTED)
                 else:
                     self._set_status("原页面已被清空，回答已忽略", MUTED)
             else:
+                if page is not None:
+                    turn_index = info.get("turn_index")
+                    turns = page.get("turns", [])
+                    if (
+                        isinstance(turn_index, int)
+                        and 0 <= turn_index < len(turns)
+                        and turns[turn_index].get("streaming")
+                    ):
+                        turns.pop(turn_index)
                 if not self.var_question.get().strip():
                     self.var_question.set(question)
                 short_error = " ".join(str(error).split())
@@ -940,14 +1174,32 @@ class LLMPanel(tk.Toplevel):
                 self._set_status(f"AI 回答失败：{short_error}", WARNING)
         else:
             if status == "ok":
-                self._add_page(kind, content, meta, messages=messages)
+                if page is not None:
+                    page["content"] = content
+                    page["streaming"] = False
+                    page["stopped"] = False
+                    page["error"] = False
+                    page["messages"] = [
+                        dict(message) for message in page.get("messages", [])
+                    ] + [{"role": "assistant", "content": content}]
                 self._set_status(
                     "点评已更新" if kind == "position" else "全局总结已更新",
                     ACCENT,
                 )
             else:
-                self._add_page(kind, error, meta, error=True, messages=messages)
+                if page is not None:
+                    partial = (page.get("content") or "").strip()
+                    page["streaming"] = False
+                    page["stopped"] = False
+                    page["error"] = True
+                    err_text = str(error)
+                    page["content"] = (
+                        partial + "\n\n——\n[输出中断] " + err_text
+                        if partial
+                        else err_text
+                    )
                 self._set_status("请求失败，详情见当前页", WARNING)
+        self._update_nav_buttons()
         if self._pending_auto and self.is_visible() and self.var_auto.get():
             self._pending_auto = False
             try:

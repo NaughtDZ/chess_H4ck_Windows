@@ -6,6 +6,7 @@ import sys
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -19,6 +20,7 @@ from core.game_record import (
     format_move_lines,
 )
 from core.llm_assist import (
+    LLMStopped,
     build_followup_messages,
     build_position_messages,
     build_summary_messages,
@@ -434,6 +436,8 @@ class TestLLMClient(unittest.TestCase):
         payloads = []
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 captured["path"] = self.path
@@ -472,11 +476,23 @@ class TestLLMClient(unittest.TestCase):
                 [{"role": "user", "content": "hello"}],
                 disable_thinking=True,
             )
+            fallback_chunks = []
+            fallback_content = chat_completion(
+                f"http://127.0.0.1:{server.server_port}/v1",
+                "sk-test",
+                "test-model",
+                [{"role": "user", "content": "hello"}],
+                timeout=None,
+                stream=True,
+                on_chunk=fallback_chunks.append,
+            )
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
         self.assertEqual(content, "测试回复")
+        self.assertEqual(fallback_content, "测试回复")
+        self.assertEqual(fallback_chunks, ["测试回复"])
         self.assertEqual(captured["path"], "/v1/chat/completions")
         self.assertEqual(captured["auth"], "Bearer sk-test")
         self.assertEqual(captured["payload"]["model"], "test-model")
@@ -485,7 +501,121 @@ class TestLLMClient(unittest.TestCase):
             [{"role": "user", "content": "hello"}],
         )
         self.assertNotIn("reasoning_effort", payloads[0])
+        self.assertNotIn("stream", payloads[0])
         self.assertEqual(payloads[1]["reasoning_effort"], "none")
+        self.assertTrue(payloads[2]["stream"])
+
+    def test_streaming_chat_completion_parses_sse_deltas(self):
+        captured = {}
+        chunks = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                captured["payload"] = json.loads(
+                    self.rfile.read(length).decode("utf-8")
+                )
+                captured["accept"] = self.headers.get("Accept")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for piece in ("你", "好", "世界"):
+                    self.wfile.write(
+                        (
+                            "data: "
+                            + json.dumps(
+                                {
+                                    "choices": [
+                                        {"delta": {"content": piece}}
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n\n"
+                        ).encode("utf-8")
+                    )
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+            def log_message(self, fmt, *args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            content = chat_completion(
+                f"http://127.0.0.1:{server.server_port}/v1",
+                "sk-test",
+                "test-model",
+                [{"role": "user", "content": "hello"}],
+                timeout=None,
+                disable_thinking=True,
+                stream=True,
+                on_chunk=chunks.append,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(content, "你好世界")
+        self.assertEqual(chunks, ["你", "好", "世界"])
+        self.assertTrue(captured["payload"]["stream"])
+        self.assertEqual(captured["payload"]["reasoning_effort"], "none")
+        self.assertIn("text/event-stream", captured["accept"])
+
+    def test_streaming_stop_event_raises_after_partial_chunk(self):
+        stop_event = threading.Event()
+        chunks = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    self.wfile.write(
+                        b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+                    )
+                    self.wfile.flush()
+                    time.sleep(0.25)
+                    self.wfile.write(
+                        b'data: {"choices":[{"delta":{"content":"late"}}]}\n\n'
+                    )
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+            def log_message(self, fmt, *args):
+                return
+
+        def on_chunk(text):
+            chunks.append(text)
+            stop_event.set()
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(LLMStopped):
+                chat_completion(
+                    f"http://127.0.0.1:{server.server_port}/v1",
+                    "sk-test",
+                    "test-model",
+                    [{"role": "user", "content": "hello"}],
+                    timeout=None,
+                    stream=True,
+                    on_chunk=on_chunk,
+                    stop_event=stop_event,
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(chunks, ["partial"])
 
 
 class TestMouseController(unittest.TestCase):

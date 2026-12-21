@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import json
+import select
 import socket
+import threading
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import chess
 
 
 class LLMError(RuntimeError):
     pass
+
+
+class LLMStopped(Exception):
+    """Raised when the user presses the panel's Stop button."""
 
 
 POSITION_SYSTEM_PROMPT = (
@@ -157,34 +163,233 @@ def chat_completions_url(base_url: str) -> str:
     return base + "/chat/completions"
 
 
+def _content_to_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text", "")))
+            else:
+                parts.append(str(item))
+        return "".join(parts)
+    return str(content)
+
+
+def _extract_message_content(result: Dict[str, Any], raw_snippet: str) -> str:
+    try:
+        content = result["choices"][0]["message"].get("content")
+    except Exception as exc:
+        raise LLMError(
+            f"API 响应缺少 choices[0].message.content：{raw_snippet}"
+        ) from exc
+    text = _content_to_text(content)
+    if not text.strip():
+        raise LLMError("API 返回了空内容")
+    return text.strip()
+
+
+def _get_response_socket(response: Any):
+    """Best-effort access to the raw socket behind a urllib response."""
+    try:
+        fp = response.fp
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            return sock
+    except Exception:
+        pass
+    try:
+        return response.fp.raw._sock
+    except Exception:
+        return None
+
+
+def _iter_stream_lines(response: Any, stop_event: Optional[threading.Event]):
+    """Yield response lines promptly while polling a stop flag.
+
+    A short select() on the raw socket lets the UI's Stop button take effect
+    even while a local model is producing no tokens.  The response object's
+    own timeout is intentionally disabled for streaming: there is no total
+    generation-time limit.
+    """
+    if stop_event is not None and stop_event.is_set():
+        raise LLMStopped()
+    sock = _get_response_socket(response)
+    if sock is None:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise LLMStopped()
+            line = response.readline()
+            if not line:
+                break
+            yield line
+        return
+
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise LLMStopped()
+        try:
+            if response.isclosed():
+                break
+        except Exception:
+            pass
+        buffered = False
+        try:
+            fp = response.fp
+            if fp is None:
+                break
+            if hasattr(fp, "peek"):
+                buffered = bool(fp.peek(0))
+        except Exception:
+            buffered = False
+        if not buffered:
+            try:
+                if hasattr(sock, "pending") and sock.pending() > 0:
+                    buffered = True
+            except Exception:
+                pass
+        ready = buffered
+        if not ready:
+            try:
+                readable, _, _ = select.select([sock], [], [], 0.1)
+                ready = bool(readable)
+            except (OSError, ValueError):
+                # A closed/non-selectable socket: fall back to a normal read
+                # which will return EOF or raise a useful error.
+                ready = True
+        if not ready:
+            continue
+        line = response.readline()
+        if not line:
+            break
+        yield line
+
+
+def _consume_stream(
+    response: Any,
+    on_chunk: Optional[Callable[[str], None]],
+    stop_event: Optional[threading.Event],
+) -> str:
+    """Parse OpenAI SSE chat-completion deltas, with a non-stream fallback."""
+    content_parts: List[str] = []
+    data_lines: List[str] = []
+    raw_lines: List[str] = []
+    saw_sse = False
+
+    def emit(text: str) -> None:
+        if text:
+            content_parts.append(text)
+            if on_chunk is not None:
+                on_chunk(text)
+
+    def dispatch_event() -> bool:
+        nonlocal data_lines, saw_sse
+        if not data_lines:
+            return False
+        payload = "\n".join(data_lines).strip()
+        data_lines = []
+        if not payload:
+            return False
+        if payload == "[DONE]":
+            return True
+        try:
+            obj = json.loads(payload)
+        except Exception:
+            # Some compatible servers put an error text in a data event.
+            raise LLMError(f"API 流式响应不是有效 JSON：{payload[:200]}")
+        if isinstance(obj, dict) and obj.get("error"):
+            raise LLMError(f"API 流式响应错误：{obj.get('error')}")
+        choices = obj.get("choices") if isinstance(obj, dict) else None
+        if not choices:
+            return False
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            message = choice.get("message")
+            container = delta if isinstance(delta, dict) else message
+            if isinstance(container, dict):
+                content = container.get("content")
+                if content:
+                    emit(_content_to_text(content))
+        return False
+
+    done = False
+    for raw_line in _iter_stream_lines(response, stop_event):
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("data:"):
+            saw_sse = True
+            data_lines.append(line[5:].lstrip())
+        elif (
+            line.startswith(":")
+            or line.startswith("event:")
+            or line.startswith("id:")
+            or line.startswith("retry:")
+        ):
+            continue
+        elif line.strip() == "":
+            if dispatch_event():
+                done = True
+                break
+        else:
+            raw_lines.append(line)
+    if not done:
+        dispatch_event()
+
+    content = "".join(content_parts).strip()
+    if not content and raw_lines and not saw_sse:
+        # A server that ignored stream=true and returned one JSON body.
+        raw = "\n".join(raw_lines)
+        try:
+            result = json.loads(raw)
+        except Exception as exc:
+            raise LLMError(f"API 响应不是有效 JSON：{raw[:200]}") from exc
+        content = _extract_message_content(result, raw[:200])
+        emit(content)
+        content = "".join(content_parts).strip()
+    if not content:
+        raise LLMError("API 返回了空内容")
+    return content
+
+
 def chat_completion(
     base_url: str,
     api_key: str,
     model: str,
     messages: List[Dict[str, str]],
     proxy: Optional[str] = None,
-    timeout: float = 60.0,
+    timeout: Optional[float] = 60.0,
     disable_thinking: bool = False,
+    stream: bool = False,
+    on_chunk: Optional[Callable[[str], None]] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> str:
     """POST to an OpenAI-compatible /chat/completions endpoint.
 
-    When ``disable_thinking`` is true, the request includes the common
-    OpenAI-compatible ``reasoning_effort: "none"`` hint.  Providers that do
-    not implement this field may reject it; the UI toggle lets users opt in
-    only where their endpoint supports it.
+    With ``stream=True`` the request asks for SSE chunks and calls
+    ``on_chunk`` for every content delta; ``timeout=None`` disables the
+    total/read timeout and ``stop_event`` lets the UI stop a local model
+    generation without waiting for a timeout.  When ``disable_thinking`` is
+    true, the request includes ``reasoning_effort: "none"``.
     """
     url = chat_completions_url(base_url)
     model = (model or "").strip()
     if not model:
         raise LLMError("Model 不能为空")
+    if stop_event is not None and stop_event.is_set():
+        raise LLMStopped()
     payload: Dict[str, Any] = {"model": model, "messages": messages}
     if disable_thinking:
         payload["reasoning_effort"] = "none"
+    if stream:
+        payload["stream"] = True
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": "ChessAssistant/2.8.1",
+        "Accept": "text/event-stream, application/json" if stream else "application/json",
+        "User-Agent": "ChessAssistant/2.9",
     }
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
@@ -204,8 +409,13 @@ def chat_completion(
             response = opener.open(request, timeout=timeout)
         else:
             response = urllib.request.urlopen(request, timeout=timeout)
+        if stream:
+            with response:
+                return _consume_stream(response, on_chunk, stop_event)
         with response:
             raw = response.read().decode("utf-8", errors="replace")
+    except LLMStopped:
+        raise
     except urllib.error.HTTPError as exc:
         try:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -217,6 +427,8 @@ def chat_completion(
         raise LLMError(f"无法连接 API：{exc.reason}") from exc
     except (TimeoutError, socket.timeout) as exc:
         raise LLMError("API 请求超时，请检查网络或稍后重试") from exc
+    except LLMError:
+        raise
     except Exception as exc:
         raise LLMError(f"请求失败：{exc}") from exc
 
@@ -224,19 +436,4 @@ def chat_completion(
         result = json.loads(raw)
     except Exception as exc:
         raise LLMError(f"API 响应不是有效 JSON：{raw[:200]}") from exc
-    try:
-        message = result["choices"][0]["message"]
-        content = message.get("content")
-    except Exception as exc:
-        raise LLMError(f"API 响应缺少 choices[0].message.content：{raw[:200]}") from exc
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, dict):
-                parts.append(str(item.get("text", "")))
-            else:
-                parts.append(str(item))
-        content = "".join(parts)
-    if content is None or not str(content).strip():
-        raise LLMError("API 返回了空内容")
-    return str(content).strip()
+    return _extract_message_content(result, raw[:200])
