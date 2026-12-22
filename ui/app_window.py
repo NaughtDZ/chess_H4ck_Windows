@@ -8,6 +8,7 @@ import ctypes
 import os
 import queue
 import sys
+import threading
 import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox, simpledialog
@@ -38,6 +39,7 @@ from core.review import (
     review_game_to_pgn,
     save_last_game,
 )
+from core.review_analysis import analyze_game_for_annotations
 from ui.status_bar import StatusBar
 from ui.board_canvas import BoardCanvas
 
@@ -122,6 +124,10 @@ class ChessOverlayApp(tk.Tk):
         self._review_variation: list = []
         self._review_variation_index = 0
         self._review_variation_anchor: Optional[int] = None
+        self._review_analysis_job_id = 0
+        self._review_analysis_stop: Optional[threading.Event] = None
+        self._review_analysis_running = False
+        self._review_analysis_thread: Optional[threading.Thread] = None
         self.review_panel = None
 
         # Build UI Components
@@ -384,6 +390,7 @@ class ChessOverlayApp(tk.Tk):
             self._exit_review_mode()
             return
         print("[App] Exiting application...")
+        self._cancel_review_analysis(silent=True)
         panel = getattr(self, "llm_panel", None)
         if panel is not None:
             try:
@@ -544,7 +551,7 @@ class ChessOverlayApp(tk.Tk):
     def _get_llm_context(self) -> dict:
         """Snapshot everything the built-in prompts need."""
         b = self.board_state
-        records = b.get_move_history()
+        records = self._current_review_records()
         fen = b.get_fen()
         game_over = False
         result_text = "未终局"
@@ -562,22 +569,58 @@ class ChessOverlayApp(tk.Tk):
             best_move = cache[1]
             eval_str = cache[2] or "尚未给出"
         last = describe_last_moves(records)
+        try:
+            current_board = chess.Board(fen)
+            starting_board = chess.Board()
+            is_initial_position = (
+                current_board.board_fen() == starting_board.board_fen()
+                and current_board.turn == starting_board.turn
+                and current_board.castling_rights == starting_board.castling_rights
+                and current_board.ep_square == starting_board.ep_square
+            )
+        except Exception:
+            is_initial_position = False
+        if self._review_mode:
+            player_color_text = "未指定（复盘）"
+        else:
+            player_color_text = "黑方" if b.player_color == chess.BLACK else "白方"
         return {
             "fen": fen,
             "side_to_move": "白方" if b.turn == chess.WHITE else "黑方",
-            "player_color": "黑方" if b.player_color == chess.BLACK else "白方",
+            "player_color": player_color_text,
             "board_ascii": board_ascii(fen),
             "last_white": last.get(chess.WHITE),
             "last_black": last.get(chess.BLACK),
             "engine_best_move": best_move,
             "engine_eval": eval_str,
             "move_count": len(records),
-            "moves_text": format_move_text(records),
+            "moves_text": format_move_text(
+                records, include_annotations=bool(self._review_mode)
+            ),
             "result_text": result_text,
             "game_over": game_over,
             "is_sandbox": b.sandbox_mode,
             "is_review": bool(self._review_mode),
+            "is_initial_position": is_initial_position,
         }
+
+    def _current_review_records(self):
+        """Return the exact mainline/variation prefix for LLM context.
+
+        ReviewMove objects are annotated asynchronously by pre-analysis, so
+        the BoardState snapshot loaded earlier may not have the latest
+        annotation strings.  Build the prefix from the review model instead
+        of relying on the cached BoardState.move_history.
+        """
+        game = self._review_game
+        if not self._review_mode or game is None:
+            return self.board_state.get_move_history()
+        if self._in_review_variation():
+            anchor = self._review_variation_anchor or 0
+            return game.records_at(anchor) + list(
+                self._review_variation[: self._review_variation_index]
+            )
+        return game.records_at(self._review_current_ply)
 
     def _toggle_llm_panel(self) -> None:
         """One-click show/hide for the left-side LLM commentary panel."""
@@ -646,6 +689,8 @@ class ChessOverlayApp(tk.Tk):
                 on_nav=self._review_navigate,
                 on_variation_jump=self._set_review_variation_index,
                 on_return_mainline=self._return_to_mainline,
+                on_analyze_all=self._on_analyze_all_click,
+                on_cancel_analysis=self._on_cancel_review_analysis_click,
                 on_flip=self._on_review_flip,
                 on_exit=self._exit_review_mode,
                 on_copy_fen=self._review_copy_fen,
@@ -699,6 +744,7 @@ class ChessOverlayApp(tk.Tk):
         self._enter_review_game(game, 0)
 
     def _enter_review_game(self, game: ReviewGame, start_ply: int = 0) -> None:
+        self._cancel_review_analysis(silent=True)
         first_entry = not self._review_mode
         if first_entry:
             live = self.board_state
@@ -713,6 +759,12 @@ class ChessOverlayApp(tk.Tk):
         self._set_review_ply(start_ply)
         panel = self._ensure_review_panel()
         panel.set_game(game, self._review_current_ply)
+        panel.set_analysis_state(
+            False,
+            "点击「全流程分析」生成走法标注"
+            if game.moves
+            else "FEN 局面无主线走法",
+        )
         panel.show()
         self._review_message("复盘就绪：←/→ 切换，或点击步数列表")
 
@@ -882,6 +934,127 @@ class ChessOverlayApp(tk.Tk):
         self._set_review_ply(anchor)
         self._review_message(f"已返回主线第 {anchor} 步")
 
+    # ------------------------------------------------------------------
+    # Review full-game pre-analysis (annotations)
+    # ------------------------------------------------------------------
+
+    def _on_analyze_all_click(self) -> None:
+        self._start_review_analysis(auto=False)
+
+    def _on_cancel_review_analysis_click(self) -> None:
+        if not self._review_analysis_running:
+            return
+        self._cancel_review_analysis(message="预分析已停止")
+        self._review_message("已停止全流程预分析")
+
+    def _cancel_review_analysis(
+        self,
+        *,
+        silent: bool = False,
+        message: str = "预分析已停止",
+    ) -> None:
+        stop_event = self._review_analysis_stop
+        if stop_event is not None:
+            stop_event.set()
+        self._review_analysis_job_id += 1
+        was_running = self._review_analysis_running
+        self._review_analysis_stop = None
+        self._review_analysis_running = False
+        self._review_analysis_thread = None
+        if self.review_panel is not None and (was_running or not silent):
+            self.review_panel.set_analysis_state(
+                False, "" if silent else message
+            )
+
+    def _review_analysis_summary(self, game: Optional[ReviewGame]) -> str:
+        if game is None or not game.moves:
+            return ""
+        counts = {"!!": 0, "!": 0, "?": 0, "??": 0}
+        analyzed = 0
+        for move in game.moves:
+            if move.eval_best_cp is not None:
+                analyzed += 1
+            annotation = getattr(move, "annotation", "") or ""
+            if annotation in counts:
+                counts[annotation] += 1
+        if analyzed == 0:
+            return ""
+        return (
+            f"完成 !!{counts['!!']} !{counts['!']} "
+            f"?{counts['?']} ??{counts['??']}"
+        )
+
+    def _start_review_analysis(self, auto: bool = False) -> None:
+        game = self._review_game
+        if not self._review_mode or game is None:
+            if not auto:
+                self._review_message("请先载入一个复盘对局")
+            return
+        if not game.moves:
+            if self.review_panel is not None:
+                self.review_panel.set_analysis_state(False, "FEN 局面无主线走法")
+            if not auto:
+                self._review_message("当前 FEN 局面没有主线走法可预分析")
+            return
+        if self._review_analysis_running:
+            if not auto:
+                self._review_message("全流程分析正在进行…")
+            return
+        self._cancel_review_analysis(silent=True)
+        self._review_analysis_job_id += 1
+        job_id = self._review_analysis_job_id
+        stop_event = threading.Event()
+        self._review_analysis_stop = stop_event
+        self._review_analysis_running = True
+        for move in game.moves:
+            move.annotation = ""
+            move.eval_best_cp = None
+            move.eval_played_cp = None
+            move.eval_loss_cp = None
+        panel = self._ensure_review_panel()
+        panel.refresh_move_list()
+        panel.set_analysis_state(True, f"预分析 0/{len(game.moves)}")
+        self._review_message("正在后台预分析全流程…")
+        worker = threading.Thread(
+            target=self._review_analysis_worker,
+            args=(job_id, game, stop_event),
+            daemon=True,
+        )
+        self._review_analysis_thread = worker
+        worker.start()
+
+    def _review_analysis_worker(
+        self,
+        job_id: int,
+        game: ReviewGame,
+        stop_event: threading.Event,
+    ) -> None:
+        def on_progress(index: int, total: int, annotation: str, loss_cp) -> None:
+            self._engine_events.put(
+                (
+                    "review_analysis_progress",
+                    job_id,
+                    index,
+                    total,
+                    annotation,
+                    loss_cp,
+                )
+            )
+
+        try:
+            analyze_game_for_annotations(
+                game,
+                on_progress=on_progress,
+                stop_event=stop_event,
+            )
+            self._engine_events.put(
+                ("review_analysis_done", job_id, bool(stop_event.is_set()))
+            )
+        except Exception as exc:
+            self._engine_events.put(
+                ("review_analysis_error", job_id, str(exc))
+            )
+
     def _play_review_variation_move(
         self,
         from_sq: Tuple[int, int],
@@ -962,6 +1135,7 @@ class ChessOverlayApp(tk.Tk):
             self._set_review_ply(self._review_game.total_plies)
 
     def _exit_review_mode(self) -> None:
+        self._cancel_review_analysis(silent=True)
         if not self._review_mode:
             if self.review_panel is not None:
                 self.review_panel.hide()
@@ -1022,6 +1196,7 @@ class ChessOverlayApp(tk.Tk):
             messagebox.showerror("导入 PGN 失败", str(exc), parent=self)
             return
         self._enter_review_game(game, 0)
+        self._start_review_analysis(auto=True)
 
     def _on_import_fen_click(self) -> None:
         initial = self.board_state.get_fen() if self._review_mode else ""
@@ -1539,6 +1714,54 @@ class ChessOverlayApp(tk.Tk):
                         self._apply_ai_move_to_state(
                             from_coords, to_coords, from_sq, to_sq
                         )
+                elif kind == "review_analysis_progress":
+                    _, job_id, index, total, annotation, loss_cp = event
+                    if (
+                        job_id != self._review_analysis_job_id
+                        or not self._review_mode
+                        or self._review_game is None
+                    ):
+                        continue
+                    if self.review_panel is not None:
+                        self.review_panel.update_move_annotation(index)
+                        self.review_panel.set_analysis_state(
+                            True, f"预分析 {index}/{total}"
+                        )
+                elif kind == "review_analysis_done":
+                    _, job_id, stopped = event
+                    if (
+                        job_id != self._review_analysis_job_id
+                        or not self._review_mode
+                    ):
+                        continue
+                    self._review_analysis_running = False
+                    self._review_analysis_stop = None
+                    self._review_analysis_thread = None
+                    if self.review_panel is not None:
+                        self.review_panel.refresh_move_list()
+                        if stopped:
+                            self.review_panel.set_analysis_state(
+                                False, "预分析已停止"
+                            )
+                        else:
+                            summary = self._review_analysis_summary(self._review_game)
+                            self.review_panel.set_analysis_state(False, summary)
+                            self._review_message(f"预分析完成：{summary}")
+                elif kind == "review_analysis_error":
+                    _, job_id, error = event
+                    if (
+                        job_id != self._review_analysis_job_id
+                        or not self._review_mode
+                    ):
+                        continue
+                    self._review_analysis_running = False
+                    self._review_analysis_stop = None
+                    self._review_analysis_thread = None
+                    if self.review_panel is not None:
+                        self.review_panel.set_analysis_state(
+                            False, "预分析失败（可重试）"
+                        )
+                    self._review_message(f"预分析失败：{error}")
         except Exception as exc:
             print(f"[App] Engine event handling error: {exc}")
 

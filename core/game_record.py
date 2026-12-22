@@ -23,19 +23,24 @@ class MoveRecord:
     # board was otherwise edited.  Older records may leave them empty.
     fen_before: Optional[str] = None
     fen_after: Optional[str] = None
+    # Optional review annotation (!, !!, ?, ??); empty for live play and
+    # variation moves.
+    annotation: str = ""
 
     @property
     def text(self) -> str:
         return self.san or self.uci
 
 
-def format_move_lines(records: List[MoveRecord]) -> List[str]:
+def format_move_lines(
+    records: List[MoveRecord], include_annotations: bool = False
+) -> List[str]:
     """Format moves as standard numbered lines, e.g. ``1. e4 e5``."""
     lines: List[str] = []
     pending_white: Optional[str] = None
     move_no = 1
     for rec in records:
-        text = rec.text
+        text = rec.text + (rec.annotation if include_annotations else "")
         if rec.color == chess.WHITE:
             if pending_white is None:
                 pending_white = text
@@ -56,8 +61,10 @@ def format_move_lines(records: List[MoveRecord]) -> List[str]:
     return lines
 
 
-def format_move_text(records: List[MoveRecord]) -> str:
-    return "\n".join(format_move_lines(records))
+def format_move_text(
+    records: List[MoveRecord], include_annotations: bool = False
+) -> str:
+    return "\n".join(format_move_lines(records, include_annotations=include_annotations))
 
 
 def describe_last_moves(records: List[MoveRecord]) -> Dict[chess.Color, str]:

@@ -74,6 +74,11 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
     ]
     if context.get("is_sandbox"):
         lines.append("【注意】当前是沙盒自由摆子模式，局面可能不是正常开局演变而来。")
+    if context.get("is_review"):
+        lines.append(
+            "【注意】当前处于复盘模式：上面的 FEN 是当前精确局面；最近走法和棋谱只包含"
+            "截至当前步骤的记录，可能来自主线或你正在研究的变体分支，不要猜测未提供的行棋。"
+        )
     lines.extend(["", "【棋盘】", context.get("board_ascii", "")])
 
     # At the initial position there is no previous move at all; omit the
@@ -88,7 +93,13 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
             lines.append(f"黑方最近一步：{last_black}")
     else:
         lines.append("")
-        lines.append("【说明】这是开局阶段，尚无上一回合走法，请不要点评“上一回合”。")
+        if context.get("is_initial_position", True):
+            lines.append("【说明】这是开局阶段，尚无上一回合走法，请不要点评“上一回合”。")
+        else:
+            lines.append(
+                "【说明】这是复盘/自定义起始局面，没有提供更早的走法；"
+                "请不要猜测“上一回合”或未给出的历史。"
+            )
 
     best_uci = context.get("engine_best_move")
     best_san = _best_move_san(fen, best_uci) if best_uci else None
@@ -108,7 +119,7 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
             "",
             "请按以下结构用中文回答：",
             "1. 局势评估：说明双方优劣势、王的安全、主要计划和关键弱点。",
-            "2. 上一回合点评：如果上面提供了最近走法，评价其质量与意图；开局无最近走法时跳过这一项。",
+            "2. 上一回合点评：如果上面提供了最近走法，评价其质量与意图；如果没有提供最近走法，跳过这一项。",
             "3. 程序推荐走法解析：把推荐走法的原因按【为何现在走】【后续计划】【风险与替代方案】分阶段说明，并给出至少一个合理的替代候选（如存在）。",
             "4. 学习建议：用一两句话总结最值得记住的要点。",
         ]
@@ -139,6 +150,12 @@ def build_summary_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
         "4. 关键着法点评：列出 3–6 个最值得复盘的回合，说明原因和更好的替代方案（如能确定）。",
         "5. 总结与建议：概括双方表现，并给出针对玩家的具体改进建议。",
     ]
+    if context.get("is_review"):
+        lines.insert(
+            6,
+            "【注意】当前处于复盘模式：棋谱只到当前复盘步骤；若在研究中盘变体，"
+            "棋谱可能包含临时变化，不一定是原对局的最终结果。",
+        )
     return [
         {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(lines)},
@@ -389,7 +406,7 @@ def chat_completion(
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json" if stream else "application/json",
-        "User-Agent": "ChessAssistant/2.12",
+        "User-Agent": "ChessAssistant/2.13",
     }
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"

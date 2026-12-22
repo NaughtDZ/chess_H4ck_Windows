@@ -36,6 +36,10 @@ class ReviewMove:
     color: chess.Color = chess.WHITE
     captured: Optional[str] = None
     promotion: Optional[str] = None
+    annotation: str = ""
+    eval_best_cp: Optional[float] = None
+    eval_played_cp: Optional[float] = None
+    eval_loss_cp: Optional[float] = None
 
 
 @dataclass
@@ -80,6 +84,7 @@ class ReviewGame:
                     promotion=move.promotion,
                     fen_before=move.fen_before,
                     fen_after=move.fen_after,
+                    annotation=move.annotation,
                 )
             )
         return result

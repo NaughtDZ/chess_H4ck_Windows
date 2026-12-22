@@ -35,6 +35,8 @@ class ReviewPanel(tk.Toplevel):
         on_nav: Callable[[str], None],
         on_variation_jump: Callable[[int], None],
         on_return_mainline: Callable,
+        on_analyze_all: Callable,
+        on_cancel_analysis: Callable,
         on_flip: Callable,
         on_exit: Callable,
         on_copy_fen: Callable,
@@ -66,6 +68,8 @@ class ReviewPanel(tk.Toplevel):
         self.on_nav = on_nav
         self.on_variation_jump = on_variation_jump
         self.on_return_mainline = on_return_mainline
+        self.on_analyze_all = on_analyze_all
+        self.on_cancel_analysis = on_cancel_analysis
         self.on_flip = on_flip
         self.on_exit = on_exit
         self.on_copy_fen = on_copy_fen
@@ -81,12 +85,14 @@ class ReviewPanel(tk.Toplevel):
         self._variation_index = 0
         self._variation_anchor = 0
         self._variation_signature = None
+        self._analysis_running = False
 
         self.var_source = tk.StringVar(value="尚未载入棋局")
         self.var_step = tk.StringVar(value="第 0 / 0 步")
         self.var_status = tk.StringVar(value="")
         self.var_jump = tk.StringVar(value="0")
         self.var_variation_title = tk.StringVar(value="")
+        self.var_analysis = tk.StringVar(value="")
 
         self._build_ui()
         self.withdraw()
@@ -191,6 +197,27 @@ class ReviewPanel(tk.Toplevel):
             fg=ACCENT,
             bg=BG,
         ).pack(side=tk.RIGHT)
+
+        analysis_row = tk.Frame(self, bg=BG)
+        analysis_row.pack(fill=tk.X, padx=12, pady=(0, 6))
+        self.btn_analyze_all = self._make_button(
+            analysis_row, "全流程分析", self.on_analyze_all
+        )
+        self.btn_analyze_all.configure(state="disabled")
+        self.btn_analyze_all.pack(side=tk.LEFT)
+        self.btn_cancel_analysis = self._make_button(
+            analysis_row, "停止分析", self.on_cancel_analysis
+        )
+        self.btn_cancel_analysis.configure(state="disabled")
+        self.btn_cancel_analysis.pack(side=tk.LEFT, padx=(5, 0))
+        tk.Label(
+            analysis_row,
+            textvariable=self.var_analysis,
+            font=("Microsoft YaHei UI", 8),
+            fg=MUTED,
+            bg=BG,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
 
         list_frame = tk.Frame(self, bg=BG)
         list_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
@@ -395,6 +422,10 @@ class ReviewPanel(tk.Toplevel):
             self.var_source.set("尚未载入棋局，请点「复盘最近」或导入 PGN / FEN")
             self.move_list.delete(0, tk.END)
             self.var_step.set("第 0 / 0 步")
+            self.var_analysis.set("")
+            self._analysis_running = False
+            self.btn_analyze_all.configure(state="disabled")
+            self.btn_cancel_analysis.configure(state="disabled")
             self._update_controls(0, 0)
             return
         token = id(game)
@@ -421,12 +452,56 @@ class ReviewPanel(tk.Toplevel):
         else:
             self.move_list.insert(tk.END, "0. 起始局面")
         for index, move in enumerate(game.moves, 1):
-            fullmove = (index + 1) // 2
-            if move.color == chess.WHITE:
-                text = f"{fullmove}. {move.san}"
-            else:
-                text = f"{fullmove}... {move.san}"
-            self.move_list.insert(tk.END, text)
+            self.move_list.insert(tk.END, self._move_notation(index, move))
+
+    @staticmethod
+    def _move_notation(index: int, move) -> str:
+        fullmove = (index + 1) // 2
+        prefix = f"{fullmove}. " if move.color == chess.WHITE else f"{fullmove}... "
+        return f"{prefix}{move.san}{getattr(move, 'annotation', '') or ''}"
+
+    def refresh_move_list(self) -> None:
+        """Rebuild the mainline list (e.g. after annotations or a re-analysis)."""
+        if self._game is None:
+            return
+        self._populate_moves(self._game)
+        if 0 <= self._ply < self.move_list.size():
+            self.move_list.selection_clear(0, tk.END)
+            self.move_list.selection_set(self._ply)
+            self.move_list.activate(self._ply)
+        self._update_controls(
+            self._ply,
+            self._game.total_plies if self._game is not None else 0,
+        )
+
+    def update_move_annotation(self, ply: int) -> None:
+        """Update one mainline row in place as pre-analysis progresses."""
+        if self._game is None or not (1 <= ply <= len(self._game.moves)):
+            return
+        if ply >= self.move_list.size():
+            return
+        text = self._move_notation(ply, self._game.moves[ply - 1])
+        self.move_list.delete(ply)
+        self.move_list.insert(ply, text)
+        if 0 <= self._ply < self.move_list.size():
+            self.move_list.selection_clear(0, tk.END)
+            self.move_list.selection_set(self._ply)
+            self.move_list.activate(self._ply)
+
+    def set_analysis_state(self, running: bool, text: str = "") -> None:
+        """Reflect background full-game analysis progress in the panel."""
+        self._analysis_running = bool(running)
+        has_moves = self._game is not None and bool(self._game.moves)
+        try:
+            self.btn_analyze_all.configure(
+                state="normal" if has_moves and not running else "disabled"
+            )
+            self.btn_cancel_analysis.configure(
+                state="normal" if running else "disabled"
+            )
+            self.var_analysis.set(text)
+        except tk.TclError:
+            pass
 
     def set_ply(self, ply: int) -> None:
         if self._variation_active:
