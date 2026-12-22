@@ -25,6 +25,9 @@ class StatusBar(tk.Frame):
         on_player_color_change: Optional[Callable[[bool], None]] = None,
         on_ai_panel_toggle: Optional[Callable[[], None]] = None,
         on_export_record: Optional[Callable[[], None]] = None,
+        on_review_toggle: Optional[Callable[[], None]] = None,
+        on_import_pgn: Optional[Callable[[], None]] = None,
+        on_import_fen: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent, height=config.STATUS_BAR_HEIGHT, bg=config.COLOR_STATUS_BG)
         self.pack_propagate(False)
@@ -38,6 +41,10 @@ class StatusBar(tk.Frame):
         self.on_player_color_change = on_player_color_change
         self.on_ai_panel_toggle = on_ai_panel_toggle
         self.on_export_record = on_export_record
+        self.on_review_toggle = on_review_toggle
+        self.on_import_pgn = on_import_pgn
+        self.on_import_fen = on_import_fen
+        self._review_active = False
         self._initial_alpha = initial_alpha
         self.logo_img = None
         # Strength state applied to the engine (not necessarily the text
@@ -55,6 +62,9 @@ class StatusBar(tk.Frame):
         self.var_key_log = tk.StringVar(value="ESC退出 | R重置 | M沙盒 | T切回合 | F翻转 | ←撤销 | →AI代走")
         self.var_alpha = tk.StringVar(value=f"{int(round(initial_alpha * 100))}%")
         self.var_overlay = tk.StringVar(value="风险: 数字=敌方攻击子数 · 越红越危险")
+        self.var_review_info = tk.StringVar(
+            value="复盘: 点击「复盘」查看最近对局，或导入 PGN / FEN"
+        )
         # Sandbox-only switches: each side can show/hide its next-move hint
         # and its attack-risk / move-gain layers.
         self.var_sandbox_white_hint = tk.BooleanVar(value=True)
@@ -149,6 +159,45 @@ class StatusBar(tk.Frame):
             bg=config.COLOR_STATUS_BG
         )
         self.lbl_ai_move.pack(side=tk.RIGHT, padx=(0, 6))
+
+        # Review row: always-visible entry point for game review / imports.
+        review_row = tk.Frame(self, bg=config.COLOR_STATUS_BG)
+        review_row.pack(fill=tk.X, padx=10, pady=(0, 2))
+        self.review_row = review_row
+
+        def _review_button(text: str, command) -> tk.Button:
+            return tk.Button(
+                review_row,
+                text=text,
+                command=command,
+                font=("Segoe UI", 8),
+                fg=config.COLOR_STATUS_TEXT,
+                bg="#3f3f46",
+                activebackground="#52525b",
+                activeforeground=config.COLOR_STATUS_TEXT,
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                padx=6,
+                pady=1,
+                cursor="hand2",
+                takefocus=0,
+            )
+
+        self.btn_review = _review_button("复盘", self._on_review_click)
+        self.btn_review.pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_review_pgn = _review_button("导入PGN", self._on_import_pgn_click)
+        self.btn_review_pgn.pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_review_fen = _review_button("导入FEN", self._on_import_fen_click)
+        self.btn_review_fen.pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(
+            review_row,
+            textvariable=self.var_review_info,
+            font=("Microsoft YaHei UI", 8),
+            fg=config.COLOR_STATUS_MUTED,
+            bg=config.COLOR_STATUS_BG,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Bottom row: Key hints / latest pressed key action feedback
         bottom_row = tk.Frame(self, bg=config.COLOR_STATUS_BG)
@@ -455,6 +504,42 @@ class StatusBar(tk.Frame):
         if self.on_export_record:
             self.on_export_record()
 
+    def _on_review_click(self) -> None:
+        if self.on_review_toggle:
+            self.on_review_toggle()
+
+    def _on_import_pgn_click(self) -> None:
+        if self.on_import_pgn:
+            self.on_import_pgn()
+
+    def _on_import_fen_click(self) -> None:
+        if self.on_import_fen:
+            self.on_import_fen()
+
+    def set_review_active(self, active: bool) -> None:
+        """Switch the status bar between review controls and live-play controls."""
+        self._review_active = bool(active)
+        self.btn_review.config(
+            text="退出复盘" if active else "复盘",
+            bg="#7c2d12" if active else "#3f3f46",
+        )
+        if active:
+            if self.sandbox_frame.winfo_manager():
+                self.sandbox_frame.pack_forget()
+            if self.chk_player_black.winfo_manager():
+                self.chk_player_black.pack_forget()
+            if self.btn_export_record.winfo_manager():
+                self.btn_export_record.pack_forget()
+            if not self.lbl_key_log.winfo_manager():
+                self.lbl_key_log.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            self.var_key_log.set(
+                "复盘: ←上一步 | →下一步 | Home开头 | End末尾 | F翻转 | Esc退出复盘"
+            )
+            self.lbl_key_log.config(fg=config.COLOR_STATUS_MUTED)
+
+    def set_review_summary(self, text: str) -> None:
+        self.var_review_info.set(text)
+
     def set_ai_panel_open(self, is_open: bool) -> None:
         """Reflect the side panel visibility on the toggle button."""
         self.btn_ai_panel.config(
@@ -615,9 +700,12 @@ class StatusBar(tk.Frame):
         else:
             self.lbl_turn.config(fg=config.COLOR_STATUS_MUTED)
 
-    def update_mode(self, is_sandbox: bool) -> None:
-        """Update sandbox/normal mode badge."""
-        if is_sandbox:
+    def update_mode(self, is_sandbox: bool, is_review: bool = False) -> None:
+        """Update normal/sandbox/review mode badge."""
+        if is_review:
+            self.var_mode.set("[复盘]")
+            self.lbl_mode.config(fg="#c084fc")
+        elif is_sandbox:
             # Keep the top row compact; the old 6-character badge squeezed the
             # AI hint/eval labels out of the 560px-wide window.
             self.var_mode.set("[沙盒]")
@@ -668,7 +756,11 @@ class StatusBar(tk.Frame):
 
     def show_key_action(self, key_name: str, action_desc: str) -> None:
         """Flash latest pressed hotkey and action description."""
-        self.var_key_log.set(f"最新操作: [{key_name}] {action_desc}  |  ESC:退出 R:重置 M:沙盒 T:切回合 F:翻转 ←:撤销 →:AI代走")
+        if self._review_active:
+            suffix = "←上一步 →下一步 | F翻转 | Esc退出"
+        else:
+            suffix = "ESC:退出 R:重置 M:沙盒 T:切回合 F:翻转 ←:撤销 →:AI代走"
+        self.var_key_log.set(f"最新操作: [{key_name}] {action_desc}  |  {suffix}")
         self.lbl_key_log.config(fg=config.COLOR_STATUS_ACCENT)
         # Reset color after 2 seconds
         self.after(2000, lambda: self.lbl_key_log.config(fg=config.COLOR_STATUS_MUTED))

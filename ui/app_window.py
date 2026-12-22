@@ -10,7 +10,7 @@ import queue
 import sys
 import tkinter as tk
 from datetime import datetime
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from typing import Optional, Tuple
 
 import chess
@@ -26,6 +26,17 @@ from core.game_record import (
 )
 from core.llm_assist import board_ascii
 from core.mouse_controller import MouseController
+from core.review import (
+    ReviewError,
+    ReviewGame,
+    get_last_game_path,
+    load_last_game,
+    records_to_review_game,
+    review_game_from_fen,
+    review_game_from_pgn,
+    review_game_to_pgn,
+    save_last_game,
+)
 from ui.status_bar import StatusBar
 from ui.board_canvas import BoardCanvas
 
@@ -100,6 +111,14 @@ class ChessOverlayApp(tk.Tk):
         # Created lazily by the AI点评 button; hidden by default.
         self.llm_panel = None
         self._shortcut_override = False
+        # Review mode keeps the live game untouched in a separate BoardState.
+        self._review_mode = False
+        self._review_game: Optional[ReviewGame] = None
+        self._review_current_ply = 0
+        self._review_board_state: Optional[BoardState] = None
+        self._review_live_state: Optional[BoardState] = None
+        self._review_live_flip = False
+        self.review_panel = None
 
         # Build UI Components
         self.status_bar = StatusBar(
@@ -114,6 +133,9 @@ class ChessOverlayApp(tk.Tk):
             on_player_color_change=self._on_player_color_change,
             on_ai_panel_toggle=self._toggle_llm_panel,
             on_export_record=self._export_move_record,
+            on_review_toggle=self._on_review_toggle,
+            on_import_pgn=self._on_import_pgn_click,
+            on_import_fen=self._on_import_fen_click,
         )
         self.status_bar.pack(side=tk.TOP, fill=tk.X)
 
@@ -210,6 +232,12 @@ class ChessOverlayApp(tk.Tk):
                 panel.reposition_left_of_main()
             except Exception:
                 pass
+        review_panel = getattr(self, "review_panel", None)
+        if review_panel is not None and review_panel.is_visible():
+            try:
+                review_panel.reposition_right_of_main()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Window Resizing
@@ -250,6 +278,8 @@ class ChessOverlayApp(tk.Tk):
         self.bind_all("<Key-F>", self._on_key_flip_board)
         self.bind_all("<Left>", self._on_key_undo)
         self.bind_all("<Right>", self._on_key_ai_move)
+        self.bind_all("<Home>", self._on_key_home)
+        self.bind_all("<End>", self._on_key_end)
 
     def _shortcut_blocked(self, event=None) -> bool:
         """Do not steal keys while typing in the ELO entry or the LLM panel."""
@@ -346,6 +376,9 @@ class ChessOverlayApp(tk.Tk):
         """Exit application cleanly."""
         if self._shortcut_blocked(event):
             return
+        if self._review_mode:
+            self._exit_review_mode()
+            return
         print("[App] Exiting application...")
         panel = getattr(self, "llm_panel", None)
         if panel is not None:
@@ -361,6 +394,10 @@ class ChessOverlayApp(tk.Tk):
         """Reset board to start position."""
         if self._shortcut_blocked(event):
             return
+        if self._review_mode:
+            self._review_message("复盘模式：请用开头/上一步/下一步/末尾或列表切换；退出复盘后再重置")
+            return
+        self._archive_last_game()
         self.board_state.reset()
         self.canvas.clear_selection()
         self.canvas.clear_ai_recommendation()
@@ -373,13 +410,16 @@ class ChessOverlayApp(tk.Tk):
         """Toggle sandbox edit mode."""
         if self._shortcut_blocked(event):
             return
+        if self._review_mode:
+            self._review_message("复盘模式：请先退出复盘，再切换沙盒模式")
+            return
         is_sandbox = self.board_state.toggle_sandbox()
         # The four per-color switches are only shown in sandbox mode.
         self.status_bar.set_sandbox_controls_visible(is_sandbox)
         self._sync_sandbox_switches_to_canvas(redraw=False)
         self.canvas.clear_selection()
         self.canvas.redraw()
-        self.status_bar.update_mode(is_sandbox)
+        self.status_bar.update_mode(is_sandbox, is_review=False)
         mode_text = "开启自由沙盒编辑 (右键可删子)" if is_sandbox else "关闭沙盒，进入对局模式"
         self.status_bar.show_key_action("M", mode_text)
         self._trigger_analysis()
@@ -388,6 +428,9 @@ class ChessOverlayApp(tk.Tk):
     def _on_key_toggle_turn(self, event=None) -> None:
         """Force toggle active turn (White <-> Black)."""
         if self._shortcut_blocked(event):
+            return
+        if self._review_mode:
+            self._review_message("复盘模式：不能强制切换走棋方；请用 ← / → 浏览对局")
             return
         self.board_state.toggle_turn()
         self.canvas.clear_selection()
@@ -408,6 +451,11 @@ class ChessOverlayApp(tk.Tk):
 
     def _on_player_color_change(self, is_black: bool) -> None:
         """Normal-mode '我执黑' checkbox: choose which side counts as ours."""
+        if self._review_mode:
+            self.status_bar.set_player_color(
+                self.board_state.player_color == chess.BLACK
+            )
+            return
         if self.board_state.sandbox_mode:
             self.status_bar.set_player_color(
                 self.board_state.player_color == chess.BLACK
@@ -445,6 +493,9 @@ class ChessOverlayApp(tk.Tk):
 
     def _export_move_record(self) -> None:
         """Export the current game record as a UTF-8 .txt file."""
+        if self._review_mode:
+            self._review_message("复盘模式下请用复盘面板的「导出 PGN」")
+            return
         if self.board_state.sandbox_mode:
             self.status_bar.show_key_action("导出", "沙盒模式下不导出棋谱")
             return
@@ -521,6 +572,7 @@ class ChessOverlayApp(tk.Tk):
             "result_text": result_text,
             "game_over": game_over,
             "is_sandbox": b.sandbox_mode,
+            "is_review": bool(self._review_mode),
         }
 
     def _toggle_llm_panel(self) -> None:
@@ -551,9 +603,297 @@ class ChessOverlayApp(tk.Tk):
         except Exception as exc:
             print(f"[App] LLM notify error: {exc}")
 
+    # ------------------------------------------------------------------
+    # Review mode
+    # ------------------------------------------------------------------
+
+    def _archive_last_game(self) -> None:
+        """Persist the latest non-empty normal game for later review."""
+        if self._review_mode:
+            return
+        state = self.board_state
+        if state.sandbox_mode:
+            return
+        records = state.get_move_history()
+        if not records:
+            return
+        try:
+            result = self._current_result_text() or "*"
+            save_last_game(get_last_game_path(), records, result=result)
+        except Exception as exc:
+            print(f"[App] last-game archive error: {exc}")
+
+    def _on_review_toggle(self) -> None:
+        if self._review_mode:
+            self._exit_review_mode()
+        else:
+            self._review_load_recent()
+
+    def _ensure_review_panel(self):
+        if self.review_panel is None:
+            from ui.review_panel import ReviewPanel
+
+            self.review_panel = ReviewPanel(
+                self,
+                on_recent=self._review_load_recent,
+                on_import_pgn=self._on_import_pgn_click,
+                on_import_fen=self._on_import_fen_click,
+                on_jump=self._set_review_ply,
+                on_flip=self._on_review_flip,
+                on_exit=self._exit_review_mode,
+                on_copy_fen=self._review_copy_fen,
+                on_export_pgn=self._review_export_pgn,
+            )
+        return self.review_panel
+
+    def _on_review_flip(self) -> None:
+        try:
+            self.focus_set()
+        except tk.TclError:
+            pass
+        is_flipped = self.canvas.toggle_flip()
+        flipped_text = "黑棋在下" if is_flipped else "白棋在下"
+        self._review_message(f"已翻转棋盘: {flipped_text}")
+
+    def _review_message(self, text: str) -> None:
+        self.status_bar.show_key_action("复盘", text)
+        if self.review_panel is not None:
+            self.review_panel.set_status(text)
+
+    def _review_load_recent(self) -> None:
+        """Load the live game if it has moves, otherwise the archived last game."""
+        if self._review_mode and self._review_live_state is not None:
+            source_state = self._review_live_state
+        else:
+            source_state = self.board_state
+        game: Optional[ReviewGame] = None
+        if not source_state.sandbox_mode:
+            records = source_state.get_move_history()
+            if records:
+                try:
+                    game = records_to_review_game(records, title="最近对局")
+                except ReviewError as exc:
+                    print(f"[Review] live game conversion error: {exc}")
+        if game is None:
+            game = load_last_game(get_last_game_path())
+        if game is None:
+            panel = self._ensure_review_panel()
+            panel.set_game(None)
+            panel.set_status("还没有可复盘的最近对局；请先走几步，或导入 PGN / FEN")
+            panel.show()
+            self.status_bar.set_review_summary("复盘: 暂无最近对局，可导入 PGN / FEN")
+            self.status_bar.show_key_action("复盘", "暂无最近对局，可导入 PGN 或 FEN")
+            return
+        self._enter_review_game(game, 0)
+
+    def _enter_review_game(self, game: ReviewGame, start_ply: int = 0) -> None:
+        first_entry = not self._review_mode
+        if first_entry:
+            live = self.board_state
+            self._review_live_state = live
+            self._review_live_flip = bool(self.canvas.flipped)
+            self._review_mode = True
+            self._review_board_state = BoardState(bottom_color=live.player_color)
+            self.status_bar.set_review_active(True)
+            self.status_bar.update_mode(False, is_review=True)
+        self._review_game = game
+        self._review_current_ply = 0
+        self._set_review_ply(start_ply)
+        panel = self._ensure_review_panel()
+        panel.set_game(game, self._review_current_ply)
+        panel.show()
+        self._review_message("复盘就绪：←/→ 切换，或点击步数列表")
+
+    def _set_review_ply(self, ply: int) -> None:
+        """Show the immutable position after ``ply`` moves in the review game."""
+        game = self._review_game
+        if game is None:
+            return
+        try:
+            ply = int(ply)
+        except Exception:
+            return
+        ply = max(0, min(game.total_plies, ply))
+        self._review_current_ply = ply
+        live = self._review_live_state
+        state = self._review_board_state
+        if state is None:
+            state = BoardState(bottom_color=live.player_color if live else chess.WHITE)
+            self._review_board_state = state
+        if live is not None:
+            state.player_color = live.player_color
+        try:
+            state.load_position(game.fen_at(ply), game.records_at(ply))
+        except Exception as exc:
+            self._review_message(f"无法载入复盘局面：{exc}")
+            return
+        self.board_state = state
+        self.canvas.board_state = state
+        self._analysis_cache = None
+        self._active_score_request_id = None
+        self._active_score_key = None
+        self.engine_worker.cancel_move_scores()
+        self.canvas.clear_selection()
+        self.canvas.clear_ai_recommendation()
+        self.canvas.redraw()
+        self.status_bar.set_sandbox_turn(state.turn == chess.WHITE)
+        self.status_bar.update_turn(state.get_turn_name(), state.is_bottom_turn())
+        self.status_bar.set_review_summary(
+            f"复盘: {game.title} · 第 {ply}/{game.total_plies} 步"
+        )
+        if self.review_panel is not None:
+            self.review_panel.set_game(game, ply)
+        last = game.move_at(ply)
+        if last is not None:
+            self._set_overlay_hint(
+                f"复盘: 上一步 {last.san} · 第 {ply}/{game.total_plies} 步",
+                config.COLOR_STATUS_MUTED,
+            )
+        else:
+            self._set_overlay_hint(
+                "复盘: 起始局面（← / → 切换着法）",
+                config.COLOR_STATUS_MUTED,
+            )
+        self._trigger_analysis()
+
+    def _review_step(self, delta: int) -> None:
+        if not self._review_mode or self._review_game is None:
+            return
+        self._set_review_ply(self._review_current_ply + delta)
+
+    def _on_key_home(self, event=None) -> None:
+        if self._shortcut_blocked(event):
+            return
+        if self._review_mode and self._review_game is not None:
+            self._set_review_ply(0)
+
+    def _on_key_end(self, event=None) -> None:
+        if self._shortcut_blocked(event):
+            return
+        if self._review_mode and self._review_game is not None:
+            self._set_review_ply(self._review_game.total_plies)
+
+    def _exit_review_mode(self) -> None:
+        if not self._review_mode:
+            if self.review_panel is not None:
+                self.review_panel.hide()
+            return
+        live = self._review_live_state
+        self._review_mode = False
+        self._review_game = None
+        self._review_current_ply = 0
+        self._review_board_state = None
+        self._review_live_state = None
+        if live is not None:
+            self.board_state = live
+            self.canvas.board_state = live
+        self.canvas.flipped = self._review_live_flip
+        if self.review_panel is not None:
+            self.review_panel.hide()
+        self.status_bar.set_review_active(False)
+        self.status_bar.set_sandbox_controls_visible(self.board_state.sandbox_mode)
+        self.status_bar.update_mode(self.board_state.sandbox_mode, is_review=False)
+        self.status_bar.set_review_summary(
+            "复盘: 点击「复盘」查看最近对局，或导入 PGN / FEN"
+        )
+        self.status_bar.set_sandbox_turn(self.board_state.turn == chess.WHITE)
+        self.status_bar.set_player_color(self.board_state.player_color == chess.BLACK)
+        self.status_bar.update_turn(
+            self.board_state.get_turn_name(), self.board_state.is_bottom_turn()
+        )
+        self._sync_sandbox_switches_to_canvas(redraw=False)
+        self._analysis_cache = None
+        self._active_score_request_id = None
+        self._active_score_key = None
+        self.engine_worker.cancel_move_scores()
+        self.canvas.clear_selection()
+        self.canvas.clear_ai_recommendation()
+        self.canvas.redraw()
+        self._trigger_analysis()
+        self.status_bar.show_key_action("复盘", "已退出复盘，返回之前对局")
+        try:
+            self.focus_set()
+        except tk.TclError:
+            pass
+
+    def _on_import_pgn_click(self) -> None:
+        filename = filedialog.askopenfilename(
+            parent=self,
+            title="导入 PGN 对局",
+            filetypes=[("PGN 棋谱", "*.pgn"), ("所有文件", "*.*")],
+        )
+        if not filename:
+            return
+        try:
+            with open(filename, "r", encoding="utf-8-sig", errors="replace") as handle:
+                raw = handle.read()
+            title = os.path.splitext(os.path.basename(filename))[0]
+            game = review_game_from_pgn(raw, title=title)
+        except (OSError, ReviewError) as exc:
+            messagebox.showerror("导入 PGN 失败", str(exc), parent=self)
+            return
+        self._enter_review_game(game, 0)
+
+    def _on_import_fen_click(self) -> None:
+        initial = self.board_state.get_fen() if self._review_mode else ""
+        fen = simpledialog.askstring(
+            "导入 FEN 局面",
+            "请输入 FEN（可包含走棋方、易位、吃过路兵等字段）：",
+            initialvalue=initial,
+            parent=self,
+        )
+        if fen is None:
+            return
+        try:
+            game = review_game_from_fen(fen)
+        except ReviewError as exc:
+            messagebox.showerror("导入 FEN 失败", str(exc), parent=self)
+            return
+        self._enter_review_game(game, 0)
+        self._review_message("已导入 FEN；可选中棋子查看引擎评分与战术标签")
+
+    def _review_copy_fen(self) -> None:
+        if not self._review_mode:
+            return
+        fen = self.board_state.get_fen()
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(fen)
+            self.update_idletasks()
+        except tk.TclError as exc:
+            self._review_message(f"复制 FEN 失败：{exc}")
+            return
+        self._review_message("已复制当前 FEN 到剪贴板")
+
+    def _review_export_pgn(self) -> None:
+        game = self._review_game
+        if game is None:
+            self._review_message("请先载入棋局")
+            return
+        filename = filedialog.asksaveasfilename(
+            parent=self,
+            title="导出复盘 PGN",
+            defaultextension=".pgn",
+            initialfile=f"chess_review_{datetime.now():%Y%m%d_%H%M%S}.pgn",
+            filetypes=[("PGN 棋谱", "*.pgn"), ("所有文件", "*.*")],
+        )
+        if not filename:
+            return
+        try:
+            text = review_game_to_pgn(game)
+            with open(filename, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        except Exception as exc:
+            messagebox.showerror("导出 PGN 失败", str(exc), parent=self)
+            return
+        self._review_message(f"PGN 已导出：{os.path.basename(filename)}")
+
     def _on_key_undo(self, event=None) -> None:
         """Undo last move / previous state."""
         if self._shortcut_blocked(event):
+            return
+        if self._review_mode:
+            self._review_step(-1)
             return
         if self.board_state.undo():
             self.canvas.clear_selection()
@@ -562,12 +902,16 @@ class ChessOverlayApp(tk.Tk):
             self.status_bar.update_turn(self.board_state.get_turn_name(), self.board_state.is_bottom_turn())
             self.status_bar.show_key_action("←", "已撤销上一步操作")
             self._trigger_analysis()
+            self._archive_last_game()
         else:
             self.status_bar.show_key_action("←", "无更多历史操作可撤销")
 
     def _on_key_ai_move(self, event=None) -> None:
         """Execute AI recommended move using mouse simulation on underlying window."""
         if self._shortcut_blocked(event):
+            return
+        if self._review_mode:
+            self._review_step(1)
             return
         if not self.board_state.is_bottom_turn():
             self.status_bar.show_key_action("→", "当前非我方回合，无法代走")
@@ -623,6 +967,7 @@ class ChessOverlayApp(tk.Tk):
         self.status_bar.update_turn(turn_name, self.board_state.is_bottom_turn())
         self.status_bar.show_key_action("→", f"AI 已落子: {from_sq} -> {to_sq}")
         self._trigger_analysis()
+        self._archive_last_game()
 
     # ------------------------------------------------------------------
     # Board & Engine Coordination
@@ -639,6 +984,12 @@ class ChessOverlayApp(tk.Tk):
 
     def _on_user_move(self, from_sq: Tuple[int, int], to_sq: Tuple[int, int]) -> None:
         """Triggered when player drags and drops any piece on the board."""
+        if self._review_mode:
+            self.canvas.clear_selection()
+            self.canvas.clear_ai_recommendation()
+            self.canvas.redraw()
+            self._review_message("复盘模式棋盘只读：请用 ← / → 或复盘面板切换着法")
+            return
         from_alg = BoardState.coords_to_algebraic(*from_sq)
         to_alg = BoardState.coords_to_algebraic(*to_sq)
 
@@ -669,6 +1020,8 @@ class ChessOverlayApp(tk.Tk):
         self.status_bar.update_turn(turn_name, self.board_state.is_bottom_turn())
         self.status_bar.show_key_action("移动", f"{from_alg} -> {to_alg}")
         self._trigger_analysis()
+        if not self.board_state.sandbox_mode:
+            self._archive_last_game()
 
     def _trigger_analysis(self) -> None:
         """Send current FEN to Stockfish background worker."""
@@ -704,6 +1057,8 @@ class ChessOverlayApp(tk.Tk):
         self.canvas.set_sandbox_layers(self._sandbox_layers_map(), redraw=redraw)
 
     def _hint_visible_for_current_state(self) -> bool:
+        if self._review_mode:
+            return True
         if self.board_state.sandbox_mode:
             switches = self._sandbox_switches()
             if self.board_state.turn == chess.WHITE:
@@ -712,6 +1067,8 @@ class ChessOverlayApp(tk.Tk):
         return self.board_state.is_bottom_turn()
 
     def _layers_enabled_for_current_state(self) -> bool:
+        if self._review_mode:
+            return True
         if self.board_state.sandbox_mode:
             switches = self._sandbox_switches()
             if self.board_state.turn == chess.WHITE:
@@ -986,6 +1343,8 @@ class ChessOverlayApp(tk.Tk):
                     )
                 elif kind == "ai_move_done":
                     _, from_sq, to_sq = event
+                    if self._review_mode:
+                        continue
                     from_coords = BoardState.algebraic_to_coords(from_sq)
                     to_coords = BoardState.algebraic_to_coords(to_sq)
                     if from_coords and to_coords:

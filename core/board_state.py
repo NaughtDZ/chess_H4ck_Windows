@@ -190,6 +190,7 @@ class BoardState:
             san=san,
             captured=target,
             promotion=promotion,
+            fen_before=self.get_fen(),
         )
 
         self.save_state()
@@ -220,6 +221,7 @@ class BoardState:
             self.turn = not self.turn
 
         self._sync_board_from_grid()
+        record.fen_after = self.get_fen()
         if self.sandbox_mode:
             # A free sandbox move makes the played-game record meaningless.
             # The pre-move snapshot in save_state() lets undo restore it.
@@ -295,6 +297,27 @@ class BoardState:
     def get_move_history(self) -> List[MoveRecord]:
         """Return a read-only-style copy of the current game record."""
         return copy.deepcopy(self.move_history)
+
+    def load_position(
+        self,
+        fen: str,
+        records: Optional[List[MoveRecord]] = None,
+    ) -> None:
+        """Load a FEN for review mode, clearing undo/sandbox state.
+
+        ``records`` is the played game prefix up to this position; it is used
+        for LLM context / summary, not for navigation (the review session owns
+        the immutable move list).
+        """
+        board = chess.Board(fen)
+        self.sandbox_mode = False
+        self._board = board
+        self.turn = board.turn
+        self._sync_grid_from_board()
+        self.history.clear()
+        self._history_move_snapshots.clear()
+        self.redo_stack.clear()
+        self.move_history = copy.deepcopy(records or [])
 
     def is_bottom_turn(self) -> bool:
         """Whether it is the player's turn (legacy method name)."""

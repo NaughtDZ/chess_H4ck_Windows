@@ -810,6 +810,10 @@ class LLMPanel(tk.Toplevel):
             # Auto commentary is intended for normal games; sandbox positions
             # can still be requested with the manual button.
             return
+        if context.get("is_review"):
+            # Review browsing can jump through many positions; only request
+            # AI commentary on demand there, not for every single step.
+            return
         if context.get("game_over"):
             self._set_status("对局已结束，可点击「总结全局棋谱」", MUTED)
             return

@@ -189,3 +189,7 @@ release/
 # Local AI API settings (may contain an API key)
 .config.ini
 .config.ini.tmp
+
+# Background archive of the latest normal game used by review mode
+.last_game.json
+.last_game.json.tmp

@@ -18,6 +18,11 @@ class MoveRecord:
     san: Optional[str] = None
     captured: Optional[str] = None
     promotion: Optional[str] = None
+    # Exact positions around the move.  Normal play fills these so a later
+    # review can replay the game even if the turn was forced with T or the
+    # board was otherwise edited.  Older records may leave them empty.
+    fen_before: Optional[str] = None
+    fen_after: Optional[str] = None
 
     @property
     def text(self) -> str:
