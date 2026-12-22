@@ -134,6 +134,10 @@ class TestMoveTactics(unittest.TestCase):
         self.assertEqual(candidate.tactical_tokens, ("#",))
         self.assertEqual(candidate.tactical_badge, "#")
         self.assertIn("将杀", analysis.format_move_hint(candidate))
+        title, detail = analysis.format_move_card(candidate, prefix="落点")
+        self.assertEqual(title, "落点 Rd8#  M1")
+        self.assertIn("#", detail)
+        self.assertIn("将杀", detail)
 
     def test_fork_move_is_marked(self):
         board = chess.Board("4k3/8/8/8/7b/8/7r/K5N1 w - - 0 1")
@@ -176,6 +180,10 @@ class TestMoveTactics(unittest.TestCase):
         hint = analysis.format_move_hint(candidate, prefix="落点")
         self.assertIn("险:无防守", hint)
         self.assertIn("应:dxe5", hint)
+        card_title, card_detail = analysis.format_move_card(candidate, prefix="落点")
+        self.assertIn("Nxe5", card_title)
+        self.assertIn("对手应手: dxe5", card_detail)
+        self.assertIn("风险: 无防守", card_detail)
 
     def test_group_move_scores_with_board_preserves_pv_san_and_reply(self):
         board = chess.Board()

@@ -378,6 +378,25 @@ def format_move_hint(score: MoveScore, prefix: str = "最佳") -> str:
     return " · ".join(parts)
 
 
+def format_move_card(score: MoveScore, prefix: str = "落点") -> Tuple[str, str]:
+    """Two-line text for the hover card drawn directly on the board."""
+    name = score.san or score.move
+    title = f"{prefix} {name}  {score.label}"
+    parts: List[str] = []
+    tokens = score.tactical_tokens
+    if tokens:
+        parts.append("".join(tokens))
+    if score.gives_mate:
+        parts.append("将杀")
+    elif score.reply_san:
+        parts.append(f"对手应手: {score.reply_san}")
+    else:
+        parts.append("对手无应手")
+    if score.risk_note:
+        parts.append(f"风险: {score.risk_note}")
+    return title, " · ".join(parts)
+
+
 def compute_attack_map(
     board: chess.Board, defender_color: chess.Color
 ) -> Dict[int, SquareRisk]:

@@ -11,6 +11,7 @@ two analysis layers:
 """
 import math
 import tkinter as tk
+import tkinter.font as tkfont
 from typing import Callable, Optional, Tuple, Dict, List
 
 import chess
@@ -170,11 +171,13 @@ class BoardCanvas(tk.Canvas):
         if square != self.hover_square:
             self.hover_square = square
             self._notify_move_hover()
+            self._draw_hover_card()
 
     def _on_mouse_leave(self, event=None) -> None:
         if self.hover_square is not None:
             self.hover_square = None
             self._notify_move_hover()
+            self._draw_hover_card()
 
     def _reset_drag_state(self) -> None:
         self.dragged_piece = None
@@ -382,6 +385,118 @@ class BoardCanvas(tk.Canvas):
             fill=fill,
             anchor=text_anchor,
             tags="overlay_label",
+        )
+
+    def _draw_hover_card(self) -> None:
+        """Draw an on-board tooltip for the hovered destination (or best move)."""
+        self.delete("hover_card")
+        if self.hover_square is None:
+            return
+        if (
+            self.board_state.sandbox_mode
+            and not self.sandbox_layers_enabled.get(self.board_state.turn, True)
+        ):
+            return
+        if not self.gain_layer_enabled or self.selected_square is None:
+            return
+        if self.dragged_piece is not None and self.drag_moved:
+            return
+        try:
+            from_alg = BoardState.coords_to_algebraic(*self.selected_square)
+            key = (self.board_state.get_fen(), from_alg)
+        except Exception:
+            return
+        scores_ready = self.move_scores_key == key and bool(self.move_scores)
+        square = self.hover_square
+        accent = "#38bdf8"
+        if scores_ready:
+            candidate = self.move_scores.get(chess.square(square[0], square[1]))
+            prefix = "落点"
+            if candidate is None:
+                candidate = max(self.move_scores.values(), key=lambda item: item.sort_key)
+                prefix = "最佳"
+            title, detail = analysis.format_move_card(candidate, prefix=prefix)
+            if candidate.is_risky:
+                title_color = "#fca5a5"
+                accent = "#fca5a5"
+            elif (
+                candidate.gives_check
+                or candidate.gives_mate
+                or candidate.capture_symbol
+            ):
+                title_color = "#fde68a"
+            else:
+                title_color = "#7dd3fc"
+        else:
+            title = "正在分析落点…"
+            detail = "评分、战术标签与对手应手稍后显示"
+            title_color = "#fde68a"
+
+        base_size = 9 if self.square_size >= 48 else 8
+        font_title = ("Microsoft YaHei UI", base_size, "bold")
+        font_detail = ("Microsoft YaHei UI", max(8, base_size - 1), "normal")
+        try:
+            title_font = tkfont.Font(font=font_title)
+            detail_font = tkfont.Font(font=font_detail)
+            title_w = title_font.measure(title)
+            detail_w = detail_font.measure(detail)
+            title_lh = max(14, int(title_font.metrics("linespace")))
+            detail_lh = max(13, int(detail_font.metrics("linespace")))
+        except Exception:
+            title_w = len(title) * 13
+            detail_w = len(detail) * 11
+            title_lh, detail_lh = 16, 15
+
+        pad_x, pad_y, gap = 9, 6, 3
+        board_px = 8 * self.square_size
+        max_card_w = max(120, int(board_px - 8))
+        card_w = int(
+            min(
+                max(190, title_w + 2 * pad_x, detail_w + 2 * pad_x),
+                max_card_w,
+            )
+        )
+        text_w = max(40, card_w - 2 * pad_x)
+        lines = max(1, int(math.ceil(detail_w / max(1, text_w)))) if detail else 1
+        card_h = pad_y * 2 + title_lh + gap + detail_lh * lines
+
+        x1, y1, x2, y2 = self.get_pixel_from_square(*square)
+        card_x = min(max(4, x1), max(4, board_px - card_w - 4))
+        if y1 - card_h - 4 >= 4:
+            card_y = y1 - card_h - 4
+        elif y2 + 4 + card_h <= board_px - 4:
+            card_y = y2 + 4
+        else:
+            card_y = min(max(4, y1 - card_h - 4), max(4, board_px - card_h - 4))
+
+        self.create_rectangle(
+            card_x,
+            card_y,
+            card_x + card_w,
+            card_y + card_h,
+            fill="#0b0f16",
+            outline=accent,
+            width=1,
+            tags="hover_card",
+        )
+        self.create_text(
+            card_x + pad_x,
+            card_y + pad_y,
+            text=title,
+            font=font_title,
+            fill=title_color,
+            anchor="nw",
+            tags="hover_card",
+        )
+        self.create_text(
+            card_x + pad_x,
+            card_y + pad_y + title_lh + gap,
+            text=detail,
+            font=font_detail,
+            fill="#e5e7eb",
+            anchor="nw",
+            width=text_w,
+            tags="hover_card",
         )
 
     # ------------------------------------------------------------------
@@ -621,6 +736,8 @@ class BoardCanvas(tk.Canvas):
                             badge_color,
                             anchor="nw",
                         )
+
+        self._draw_hover_card()
 
     def _draw_ai_move(self, from_sq_str: str, to_sq_str: str) -> None:
         """Draw highlight squares and a stylish arrow for AI recommendation."""
