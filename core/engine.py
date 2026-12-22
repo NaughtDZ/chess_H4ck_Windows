@@ -471,6 +471,7 @@ class EngineWorker:
                         "Move": pv[0].uci(),
                         "Centipawn": pov.score(),
                         "Mate": pov.mate(),
+                        "PV": [move.uci() for move in pv],
                     })
         except Exception as ex:
             error = str(ex)
@@ -480,7 +481,7 @@ class EngineWorker:
 
         if error is None:
             try:
-                scores = group_move_scores(top_moves)
+                scores = group_move_scores(top_moves, board)
             except Exception as ex:
                 error = str(ex)
                 scores = {}

@@ -120,6 +120,83 @@ class TestMoveScoring(unittest.TestCase):
         self.assertEqual(q(100, None, None, 2), 2)   # missed forced mate
 
 
+class TestMoveTactics(unittest.TestCase):
+    def test_checkmate_and_tactical_badge(self):
+        board = chess.Board("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1")
+        grouped = analysis.group_move_scores(
+            [{"Move": "d1d8", "PV": ["d1d8"], "Mate": 1}], board
+        )
+        candidate = grouped[chess.D8]
+        self.assertEqual(candidate.san, "Rd8#")
+        self.assertTrue(candidate.gives_check)
+        self.assertTrue(candidate.gives_mate)
+        self.assertEqual(candidate.reply_san, "")
+        self.assertEqual(candidate.tactical_tokens, ("#",))
+        self.assertEqual(candidate.tactical_badge, "#")
+        self.assertIn("将杀", analysis.format_move_hint(candidate))
+
+    def test_fork_move_is_marked(self):
+        board = chess.Board("4k3/8/8/8/7b/8/7r/K5N1 w - - 0 1")
+        tactics = analysis.analyze_move_tactics(
+            board, chess.Move.from_uci("g1f3")
+        )
+        self.assertEqual(tactics.san, "Nf3")
+        self.assertTrue(tactics.is_fork)
+        candidate = analysis.MoveScore(
+            "g1f3", chess.F3, san=tactics.san, is_fork=tactics.is_fork
+        )
+        self.assertIn("叉", candidate.tactical_tokens)
+
+    def test_move_creating_a_pin_is_marked(self):
+        board = chess.Board("4k3/8/8/4n3/8/8/8/K2R4 w - - 0 1")
+        tactics = analysis.analyze_move_tactics(
+            board, chess.Move.from_uci("d1e1")
+        )
+        self.assertTrue(tactics.is_pin)
+        candidate = analysis.MoveScore(
+            "d1e1", chess.E1, san=tactics.san, is_pin=tactics.is_pin
+        )
+        self.assertIn("牵", candidate.tactical_tokens)
+
+    def test_capture_with_undefended_landing_square_warns(self):
+        board = chess.Board("4k3/8/3p4/4p3/8/5N2/8/K7 w - - 0 1")
+        grouped = analysis.group_move_scores(
+            [{"Move": "f3e5", "PV": ["f3e5", "d6e5"], "Centipawn": 120}],
+            board,
+        )
+        candidate = grouped[chess.E5]
+        self.assertEqual(candidate.san, "Nxe5")
+        self.assertEqual(candidate.capture_symbol, "p")
+        self.assertEqual(candidate.capture_name, "兵")
+        self.assertAlmostEqual(candidate.capture_value, 1.0)
+        self.assertTrue(candidate.is_risky)
+        self.assertEqual(candidate.risk_note, "无防守")
+        self.assertEqual(candidate.tactical_badge, "!×兵")
+        self.assertEqual(candidate.reply_san, "dxe5")
+        hint = analysis.format_move_hint(candidate, prefix="落点")
+        self.assertIn("险:无防守", hint)
+        self.assertIn("应:dxe5", hint)
+
+    def test_group_move_scores_with_board_preserves_pv_san_and_reply(self):
+        board = chess.Board()
+        grouped = analysis.group_move_scores(
+            [
+                {
+                    "Move": "g1f3",
+                    "PV": ["g1f3", "g8f6", "b1c3"],
+                    "Centipawn": 25,
+                }
+            ],
+            board,
+        )
+        candidate = grouped[chess.F3]
+        self.assertEqual(candidate.san, "Nf3")
+        self.assertEqual(candidate.pv, ("g1f3", "g8f6", "b1c3"))
+        self.assertEqual(candidate.pv_san, ("Nf3", "Nf6", "Nc3"))
+        self.assertEqual(candidate.reply_san, "Nf6")
+        self.assertIn("应:Nf6", analysis.format_move_hint(candidate))
+
+
 class TestBoardSnapshot(unittest.TestCase):
     def test_board_copy_is_independent(self):
         state = BoardState()

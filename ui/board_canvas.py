@@ -28,6 +28,7 @@ class BoardCanvas(tk.Canvas):
         on_move_callback: Callable[[Tuple[int, int], Tuple[int, int]], None],
         on_selection_change: Optional[Callable[[Optional[Tuple[int, int]]], None]] = None,
         on_board_edit: Optional[Callable[[Tuple[int, int]], None]] = None,
+        on_move_hover: Optional[Callable[[Optional[Tuple[int, int]]], None]] = None,
     ):
         super().__init__(
             parent,
@@ -39,6 +40,7 @@ class BoardCanvas(tk.Canvas):
         self.on_move_callback = on_move_callback
         self.on_selection_change = on_selection_change
         self.on_board_edit = on_board_edit
+        self.on_move_hover = on_move_hover
 
         # Visual state
         self.flipped: bool = False
@@ -58,6 +60,7 @@ class BoardCanvas(tk.Canvas):
         self.move_scores: Dict[int, analysis.MoveScore] = {}
         self.move_scores_key: Optional[Tuple[str, str]] = None
         self.gain_layer_enabled: bool = True
+        self.hover_square: Optional[Tuple[int, int]] = None
         # Sandbox-only per-color switches (set by the app from the status bar).
         self.sandbox_layers_enabled: Dict[chess.Color, bool] = {
             chess.WHITE: True,
@@ -72,6 +75,8 @@ class BoardCanvas(tk.Canvas):
         self.bind("<B1-Motion>", self._on_mouse_drag)
         self.bind("<ButtonRelease-1>", self._on_mouse_up)
         self.bind("<Button-3>", self._on_right_click)  # Right click to remove piece in sandbox
+        self.bind("<Motion>", self._on_mouse_move)
+        self.bind("<Leave>", self._on_mouse_leave)
 
     @property
     def square_size(self) -> float:
@@ -151,6 +156,25 @@ class BoardCanvas(tk.Canvas):
     def _notify_selection(self) -> None:
         if self.on_selection_change is not None:
             self.on_selection_change(self.selected_square)
+
+    def _notify_move_hover(self) -> None:
+        if self.on_move_hover is not None:
+            self.on_move_hover(self.hover_square)
+
+    def _on_mouse_move(self, event) -> None:
+        """Track the hovered square for the gain-layer detail hint."""
+        try:
+            square = self.get_square_from_pixel(event.x, event.y)
+        except Exception:
+            square = None
+        if square != self.hover_square:
+            self.hover_square = square
+            self._notify_move_hover()
+
+    def _on_mouse_leave(self, event=None) -> None:
+        if self.hover_square is not None:
+            self.hover_square = None
+            self._notify_move_hover()
 
     def _reset_drag_state(self) -> None:
         self.dragged_piece = None
@@ -320,6 +344,7 @@ class BoardCanvas(tk.Canvas):
         font,
         fill: str,
         bg: str = "#0b0f16",
+        anchor: str = "se",
     ) -> None:
         """Small dark badge with one text item (2 canvas items total)."""
         try:
@@ -327,13 +352,22 @@ class BoardCanvas(tk.Canvas):
         except (TypeError, IndexError, ValueError):
             font_pt = 9
         font_px = max(8, int(round(font_pt * 1.33)))
-        text_w = max(font_px, int(round(len(text) * font_px * 0.60)))
+        text_w = max(
+            font_px,
+            int(round(sum(font_px if ord(ch) > 127 else font_px * 0.60 for ch in text)))
+        )
         pad_x = max(3, font_px // 4)
         pad_y = max(2, font_px // 5)
         w = text_w + 2 * pad_x
         h = font_px + 2 * pad_y
-        x2, y2 = x, y
-        x1, y1 = x2 - w, y2 - h
+        if anchor == "nw":
+            x1, y1 = x, y
+            x2, y2 = x1 + w, y1 + h
+            text_x, text_y, text_anchor = x1 + pad_x, y1 + pad_y, "nw"
+        else:
+            x2, y2 = x, y
+            x1, y1 = x2 - w, y2 - h
+            text_x, text_y, text_anchor = x2 - pad_x, y2 - pad_y, "se"
         self.create_rectangle(
             x1, y1, x2, y2,
             fill=bg,
@@ -341,12 +375,12 @@ class BoardCanvas(tk.Canvas):
             tags="overlay_label",
         )
         self.create_text(
-            x2 - pad_x,
-            y2 - pad_y,
+            text_x,
+            text_y,
             text=text,
             font=font,
             fill=fill,
-            anchor="se",
+            anchor=text_anchor,
             tags="overlay_label",
         )
 
@@ -546,6 +580,7 @@ class BoardCanvas(tk.Canvas):
                 file_idx = chess.square_file(square)
                 rank_idx = chess.square_rank(square)
                 x1, y1, x2, y2 = self.get_pixel_from_square(file_idx, rank_idx)
+                candidate = None
                 if scores_ready:
                     candidate = score_map.get(square)
                     if candidate is not None:
@@ -561,6 +596,31 @@ class BoardCanvas(tk.Canvas):
                     font_overlay,
                     config.COLOR_OVERLAY_TEXT,
                 )
+                if scores_ready and candidate is not None:
+                    tokens = candidate.tactical_tokens
+                    if tokens:
+                        # Keep the top-left tag readable on small/resized boards.
+                        limit = 4 if sq_size >= 56 else (2 if sq_size < 42 else 3)
+                        shown = tokens[:limit]
+                        badge = "".join(shown) + ("…" if len(tokens) > limit else "")
+                        if candidate.is_risky:
+                            badge_color = "#fca5a5"
+                        elif (
+                            candidate.gives_check
+                            or candidate.gives_mate
+                            or candidate.capture_symbol
+                        ):
+                            badge_color = "#fde68a"
+                        else:
+                            badge_color = "#7dd3fc"
+                        self._draw_badge_text(
+                            x1 + 3,
+                            y1 + 2,
+                            badge,
+                            font_overlay,
+                            badge_color,
+                            anchor="nw",
+                        )
 
     def _draw_ai_move(self, from_sq_str: str, to_sq_str: str) -> None:
         """Draw highlight squares and a stylish arrow for AI recommendation."""

@@ -31,7 +31,7 @@ from ui.board_canvas import BoardCanvas
 
 
 DEFAULT_RISK_HINT = "风险: 数字=敌方攻击子数 · 越红越危险"
-DEFAULT_GAIN_HINT = "收益: 走后评分(走棋方视角) · 绿优红劣"
+DEFAULT_GAIN_HINT = "收益: ×吃子 +将 #杀 叉/牵/胁 !风险 · 悬停落点看对手应手"
 
 
 class ChessOverlayApp(tk.Tk):
@@ -123,6 +123,7 @@ class ChessOverlayApp(tk.Tk):
             on_move_callback=self._on_user_move,
             on_selection_change=self._on_selection_change,
             on_board_edit=self._on_sandbox_board_edited,
+            on_move_hover=self._on_move_hover,
         )
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self._sync_sandbox_switches_to_canvas(redraw=False)
@@ -855,6 +856,42 @@ class ChessOverlayApp(tk.Tk):
             fen, from_alg, [move.uci() for move in moves], request_id
         )
 
+    def _on_move_hover(self, square: Optional[Tuple[int, int]]) -> None:
+        """Show tactical details for the hovered legal destination."""
+        if self.board_state.sandbox_mode and not self._layers_enabled_for_current_state():
+            return
+        self._update_gain_hint(square)
+
+    def _update_gain_hint(
+        self, hover_square: Optional[Tuple[int, int]] = None
+    ) -> bool:
+        selected = self.canvas.selected_square
+        if selected is None:
+            return False
+        from_alg = BoardState.coords_to_algebraic(*selected)
+        key = (self.board_state.get_fen(), from_alg)
+        if self.canvas.move_scores_key != key or not self.canvas.move_scores:
+            return False
+        scores = self.canvas.move_scores
+        candidate = None
+        if hover_square is not None:
+            try:
+                candidate = scores.get(chess.square(hover_square[0], hover_square[1]))
+            except Exception:
+                candidate = None
+        if candidate is not None:
+            self._set_overlay_hint(
+                analysis.format_move_hint(candidate, prefix="落点"),
+                config.COLOR_STATUS_ACCENT,
+            )
+        else:
+            best = max(scores.values(), key=lambda item: item.sort_key)
+            self._set_overlay_hint(
+                analysis.format_move_hint(best, prefix="最佳"),
+                config.COLOR_STATUS_SUCCESS,
+            )
+        return True
+
     def _apply_move_scores(
         self,
         request_id: int,
@@ -885,9 +922,10 @@ class ChessOverlayApp(tk.Tk):
             return
 
         self.canvas.set_move_scores(fen, from_square, scores)
-        self._set_overlay_hint(
-            DEFAULT_GAIN_HINT, config.COLOR_STATUS_SUCCESS
-        )
+        if not self._update_gain_hint(self.canvas.hover_square):
+            self._set_overlay_hint(
+                DEFAULT_GAIN_HINT, config.COLOR_STATUS_SUCCESS
+            )
 
     # ------------------------------------------------------------------
     # Engine event bridge

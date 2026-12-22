@@ -721,6 +721,9 @@ class TestEngineWorker(unittest.TestCase):
         for square, score in scores.items():
             self.assertEqual(score.to_square, square)
             self.assertTrue(score.cp is not None or score.mate is not None)
+            self.assertIn(score.san, {"Nf3", "Nh3"})
+            self.assertTrue(score.pv)
+            self.assertTrue(score.pv_san)
         print(
             "Move score test passed:",
             {chess.square_name(k): v.label for k, v in scores.items()},
