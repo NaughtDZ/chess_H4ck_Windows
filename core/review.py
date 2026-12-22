@@ -1,7 +1,6 @@
 """Review-mode game model and PGN/FEN/last-game helpers."""
 from __future__ import annotations
 
-import copy
 import io
 import json
 import os
@@ -119,6 +118,23 @@ def _review_move_from_board(board: chess.Board, move: chess.Move) -> ReviewMove:
         color=piece.color if piece is not None else before.turn,
         captured=captured,
         promotion=promotion,
+    )
+
+
+def record_from_board_move(board: chess.Board, move: chess.Move) -> MoveRecord:
+    """Build a normal MoveRecord (with exact FENs) for a legal board move."""
+    review_move = _review_move_from_board(board.copy(stack=False), move)
+    return MoveRecord(
+        color=review_move.color,
+        from_square=review_move.from_square,
+        to_square=review_move.to_square,
+        piece=review_move.piece,
+        uci=review_move.uci,
+        san=review_move.san,
+        captured=review_move.captured,
+        promotion=review_move.promotion,
+        fen_before=review_move.fen_before,
+        fen_after=review_move.fen_after,
     )
 
 

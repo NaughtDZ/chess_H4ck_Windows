@@ -31,6 +31,7 @@ from core.review import (
     ReviewGame,
     get_last_game_path,
     load_last_game,
+    record_from_board_move,
     records_to_review_game,
     review_game_from_fen,
     review_game_from_pgn,
@@ -118,6 +119,9 @@ class ChessOverlayApp(tk.Tk):
         self._review_board_state: Optional[BoardState] = None
         self._review_live_state: Optional[BoardState] = None
         self._review_live_flip = False
+        self._review_variation: list = []
+        self._review_variation_index = 0
+        self._review_variation_anchor: Optional[int] = None
         self.review_panel = None
 
         # Build UI Components
@@ -639,6 +643,9 @@ class ChessOverlayApp(tk.Tk):
                 on_import_pgn=self._on_import_pgn_click,
                 on_import_fen=self._on_import_fen_click,
                 on_jump=self._set_review_ply,
+                on_nav=self._review_navigate,
+                on_variation_jump=self._set_review_variation_index,
+                on_return_mainline=self._return_to_mainline,
                 on_flip=self._on_review_flip,
                 on_exit=self._exit_review_mode,
                 on_copy_fen=self._review_copy_fen,
@@ -677,6 +684,11 @@ class ChessOverlayApp(tk.Tk):
         if game is None:
             game = load_last_game(get_last_game_path())
         if game is None:
+            if self._review_mode:
+                self._review_message(
+                    "没有可用的最近对局；可继续当前复盘或导入 PGN / FEN"
+                )
+                return
             panel = self._ensure_review_panel()
             panel.set_game(None)
             panel.set_status("还没有可复盘的最近对局；请先走几步，或导入 PGN / FEN")
@@ -704,17 +716,21 @@ class ChessOverlayApp(tk.Tk):
         panel.show()
         self._review_message("复盘就绪：←/→ 切换，或点击步数列表")
 
-    def _set_review_ply(self, ply: int) -> None:
-        """Show the immutable position after ``ply`` moves in the review game."""
-        game = self._review_game
-        if game is None:
-            return
-        try:
-            ply = int(ply)
-        except Exception:
-            return
-        ply = max(0, min(game.total_plies, ply))
-        self._review_current_ply = ply
+    def _clear_review_variation(self) -> None:
+        self._review_variation = []
+        self._review_variation_index = 0
+        self._review_variation_anchor = None
+
+    def _in_review_variation(self) -> bool:
+        return self._review_variation_anchor is not None
+
+    def _apply_review_position(
+        self,
+        fen: str,
+        records,
+        overlay_text: str,
+    ) -> None:
+        """Load one review/variation position without touching the live game."""
         live = self._review_live_state
         state = self._review_board_state
         if state is None:
@@ -722,11 +738,7 @@ class ChessOverlayApp(tk.Tk):
             self._review_board_state = state
         if live is not None:
             state.player_color = live.player_color
-        try:
-            state.load_position(game.fen_at(ply), game.records_at(ply))
-        except Exception as exc:
-            self._review_message(f"无法载入复盘局面：{exc}")
-            return
+        state.load_position(fen, records)
         self.board_state = state
         self.canvas.board_state = state
         self._analysis_cache = None
@@ -738,39 +750,215 @@ class ChessOverlayApp(tk.Tk):
         self.canvas.redraw()
         self.status_bar.set_sandbox_turn(state.turn == chess.WHITE)
         self.status_bar.update_turn(state.get_turn_name(), state.is_bottom_turn())
+        self._set_overlay_hint(overlay_text, config.COLOR_STATUS_MUTED)
+        self._trigger_analysis()
+
+    def _set_review_ply(self, ply: int) -> None:
+        """Show the immutable mainline position after ``ply`` moves.
+
+        Any active variation is discarded: clicking/jumping to a mainline move
+        immediately returns to ordinary review mode.
+        """
+        game = self._review_game
+        if game is None:
+            return
+        try:
+            ply = int(ply)
+        except Exception:
+            return
+        ply = max(0, min(game.total_plies, ply))
+        self._clear_review_variation()
+        self._review_current_ply = ply
+        last = game.move_at(ply)
+        if last is not None:
+            overlay_text = (
+                f"复盘: 上一步 {last.san} · 第 {ply}/{game.total_plies} 步"
+            )
+        else:
+            overlay_text = "复盘: 起始局面（← / → 切换着法；可直接走子研究变体）"
+        try:
+            self._apply_review_position(
+                game.fen_at(ply), game.records_at(ply), overlay_text
+            )
+        except Exception as exc:
+            self._review_message(f"无法载入复盘局面：{exc}")
+            return
         self.status_bar.set_review_summary(
             f"复盘: {game.title} · 第 {ply}/{game.total_plies} 步"
         )
         if self.review_panel is not None:
             self.review_panel.set_game(game, ply)
-        last = game.move_at(ply)
-        if last is not None:
-            self._set_overlay_hint(
-                f"复盘: 上一步 {last.san} · 第 {ply}/{game.total_plies} 步",
-                config.COLOR_STATUS_MUTED,
+            self.review_panel.set_status(
+                f"主线第 {ply} / {game.total_plies} 步"
+            )
+
+    def _variation_position_fen(self, index: int) -> str:
+        game = self._review_game
+        anchor = self._review_variation_anchor
+        if game is None or anchor is None:
+            raise ReviewError("当前没有活动的变体")
+        board = chess.Board(game.fen_at(anchor))
+        for record in self._review_variation[:index]:
+            move = chess.Move.from_uci(record.uci)
+            if move not in board.legal_moves:
+                raise ReviewError(f"变体走法不合法：{record.text}")
+            board.push(move)
+        return board.fen()
+
+    def _set_review_variation_index(self, index: int) -> None:
+        """Show a position inside the current variation line."""
+        game = self._review_game
+        anchor = self._review_variation_anchor
+        if game is None or anchor is None:
+            return
+        try:
+            index = max(0, min(len(self._review_variation), int(index)))
+        except Exception:
+            return
+        if index == self._review_variation_index:
+            return
+        self._review_variation_index = index
+        try:
+            fen = self._variation_position_fen(index)
+        except Exception as exc:
+            self._review_message(f"无法载入变体局面：{exc}")
+            return
+        records = game.records_at(anchor) + list(self._review_variation[:index])
+        if index > 0:
+            last = self._review_variation[index - 1]
+            overlay_text = (
+                f"变体: 上一步 {last.text} · {index}/{len(self._review_variation)} 步"
             )
         else:
-            self._set_overlay_hint(
-                "复盘: 起始局面（← / → 切换着法）",
-                config.COLOR_STATUS_MUTED,
+            overlay_text = (
+                f"变体: 主线第 {anchor} 步（点击主线走子或「返回主线」退出）"
             )
-        self._trigger_analysis()
+        try:
+            self._apply_review_position(fen, records, overlay_text)
+        except Exception as exc:
+            self._review_message(f"无法载入变体局面：{exc}")
+            return
+        self.status_bar.set_review_summary(
+            f"复盘变体: 主线第 {anchor} 步 · {index}/{len(self._review_variation)} 步"
+        )
+        if self.review_panel is not None:
+            self.review_panel.set_variation(
+                self._review_variation, index, anchor
+            )
+            self.review_panel.set_status(
+                f"变体第 {index} / {len(self._review_variation)} 步 · "
+                "点击主线着法或「返回主线」退出"
+            )
+
+    def _review_navigate(self, action: str) -> None:
+        """Panel navigation buttons: operate on variation if active, else mainline."""
+        if not self._review_mode or self._review_game is None:
+            return
+        if self._in_review_variation():
+            total = len(self._review_variation)
+            if action == "start":
+                self._set_review_variation_index(0)
+            elif action == "prev":
+                self._set_review_variation_index(self._review_variation_index - 1)
+            elif action == "next":
+                self._set_review_variation_index(self._review_variation_index + 1)
+            elif action == "end":
+                self._set_review_variation_index(total)
+            return
+        if action == "start":
+            self._set_review_ply(0)
+        elif action == "prev":
+            self._set_review_ply(self._review_current_ply - 1)
+        elif action == "next":
+            self._set_review_ply(self._review_current_ply + 1)
+        elif action == "end":
+            self._set_review_ply(self._review_game.total_plies)
+
+    def _return_to_mainline(self) -> None:
+        """Discard the variation and return to its anchor on the mainline."""
+        anchor = self._review_variation_anchor
+        if anchor is None:
+            return
+        self._set_review_ply(anchor)
+        self._review_message(f"已返回主线第 {anchor} 步")
+
+    def _play_review_variation_move(
+        self,
+        from_sq: Tuple[int, int],
+        to_sq: Tuple[int, int],
+    ) -> None:
+        """Play a legal move from the selected review position into a variation."""
+        if not self._review_mode or self._review_game is None:
+            return
+        board = self.board_state.get_board_copy()
+        from_alg = BoardState.coords_to_algebraic(*from_sq)
+        to_alg = BoardState.coords_to_algebraic(*to_sq)
+        piece = board.piece_at(chess.square(from_sq[0], from_sq[1]))
+        promotion = None
+        if (
+            piece is not None
+            and piece.piece_type == chess.PAWN
+            and to_sq[1] in (0, 7)
+        ):
+            promotion = "q"
+        try:
+            move = chess.Move.from_uci(f"{from_alg}{to_alg}{promotion or ''}")
+        except Exception:
+            move = None
+        if move is None or move not in board.legal_moves:
+            self.canvas.clear_selection()
+            self.canvas.clear_ai_recommendation()
+            self.canvas.redraw()
+            self._set_overlay_hint(
+                "变体只能走合法着法；请重新选择棋子",
+                config.COLOR_STATUS_WARNING,
+            )
+            self._review_message("变体只能走合法着法；请重新选择棋子")
+            return
+
+        if self._review_variation_anchor is None:
+            self._review_variation_anchor = self._review_current_ply
+            self._review_variation = []
+            self._review_variation_index = 0
+        if self._review_variation_index < len(self._review_variation):
+            del self._review_variation[self._review_variation_index:]
+        try:
+            record = record_from_board_move(board, move)
+        except Exception as exc:
+            self._review_message(f"无法记录变体走法：{exc}")
+            return
+        self._review_variation.append(record)
+        self._set_review_variation_index(len(self._review_variation))
+        self._review_message(
+            f"变体: {record.text} · 点击主线任意着法或「返回主线」"
+        )
 
     def _review_step(self, delta: int) -> None:
         if not self._review_mode or self._review_game is None:
             return
-        self._set_review_ply(self._review_current_ply + delta)
+        if self._in_review_variation():
+            self._set_review_variation_index(self._review_variation_index + delta)
+        else:
+            self._set_review_ply(self._review_current_ply + delta)
 
     def _on_key_home(self, event=None) -> None:
         if self._shortcut_blocked(event):
             return
-        if self._review_mode and self._review_game is not None:
+        if not self._review_mode or self._review_game is None:
+            return
+        if self._in_review_variation():
+            self._set_review_variation_index(0)
+        else:
             self._set_review_ply(0)
 
     def _on_key_end(self, event=None) -> None:
         if self._shortcut_blocked(event):
             return
-        if self._review_mode and self._review_game is not None:
+        if not self._review_mode or self._review_game is None:
+            return
+        if self._in_review_variation():
+            self._set_review_variation_index(len(self._review_variation))
+        else:
             self._set_review_ply(self._review_game.total_plies)
 
     def _exit_review_mode(self) -> None:
@@ -784,6 +972,7 @@ class ChessOverlayApp(tk.Tk):
         self._review_current_ply = 0
         self._review_board_state = None
         self._review_live_state = None
+        self._clear_review_variation()
         if live is not None:
             self.board_state = live
             self.canvas.board_state = live
@@ -854,6 +1043,7 @@ class ChessOverlayApp(tk.Tk):
 
     def _review_copy_fen(self) -> None:
         if not self._review_mode:
+            self._review_message("请先载入棋局后再复制 FEN")
             return
         fen = self.board_state.get_fen()
         try:
@@ -886,7 +1076,8 @@ class ChessOverlayApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("导出 PGN 失败", str(exc), parent=self)
             return
-        self._review_message(f"PGN 已导出：{os.path.basename(filename)}")
+        note = "（只导出主线，不含当前变体）" if self._in_review_variation() else ""
+        self._review_message(f"PGN 已导出：{os.path.basename(filename)}{note}")
 
     def _on_key_undo(self, event=None) -> None:
         """Undo last move / previous state."""
@@ -985,10 +1176,7 @@ class ChessOverlayApp(tk.Tk):
     def _on_user_move(self, from_sq: Tuple[int, int], to_sq: Tuple[int, int]) -> None:
         """Triggered when player drags and drops any piece on the board."""
         if self._review_mode:
-            self.canvas.clear_selection()
-            self.canvas.clear_ai_recommendation()
-            self.canvas.redraw()
-            self._review_message("复盘模式棋盘只读：请用 ← / → 或复盘面板切换着法")
+            self._play_review_variation_move(from_sq, to_sq)
             return
         from_alg = BoardState.coords_to_algebraic(*from_sq)
         to_alg = BoardState.coords_to_algebraic(*to_sq)

@@ -1,9 +1,7 @@
 """Unit tests for the review-mode game model and persistence helpers."""
 import json
-import os
 import tempfile
 import unittest
-from pathlib import Path
 
 import chess
 import chess.pgn
@@ -17,6 +15,7 @@ from core.review import (
     review_game_from_fen,
     review_game_from_pgn,
     review_game_to_pgn,
+    record_from_board_move,
     save_last_game,
 )
 
@@ -52,6 +51,21 @@ class TestReviewModel(unittest.TestCase):
         self.assertEqual(game.move_at(2).san, "e5")
         self.assertEqual(len(game.records_at(2)), 2)
         self.assertEqual(game.records_at(2)[-1].uci, "e7e5")
+
+    def test_record_from_board_move_can_build_variation_records(self):
+        board = chess.Board()
+        move = chess.Move.from_uci("e2e4")
+        record = record_from_board_move(board, move)
+        self.assertEqual(record.san, "e4")
+        self.assertEqual(record.uci, "e2e4")
+        self.assertEqual(record.color, chess.WHITE)
+        self.assertEqual(record.fen_before, board.fen())
+        expected = chess.Board()
+        expected.push(move)
+        self.assertEqual(record.fen_after, expected.fen())
+        # The source board is not mutated, so it can be reused for branching.
+        self.assertIsNone(board.piece_at(chess.E4))
+        self.assertEqual(board.turn, chess.WHITE)
 
     def test_pgn_import_standard_and_custom_setup(self):
         pgn = (

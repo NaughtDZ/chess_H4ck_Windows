@@ -7,6 +7,7 @@ from typing import Callable, Optional
 import chess
 
 import config
+from core.game_record import MoveRecord
 from core.review import ReviewGame
 
 
@@ -31,6 +32,9 @@ class ReviewPanel(tk.Toplevel):
         on_import_pgn: Callable,
         on_import_fen: Callable,
         on_jump: Callable[[int], None],
+        on_nav: Callable[[str], None],
+        on_variation_jump: Callable[[int], None],
+        on_return_mainline: Callable,
         on_flip: Callable,
         on_exit: Callable,
         on_copy_fen: Callable,
@@ -59,6 +63,9 @@ class ReviewPanel(tk.Toplevel):
         self.on_import_pgn = on_import_pgn
         self.on_import_fen = on_import_fen
         self.on_jump = on_jump
+        self.on_nav = on_nav
+        self.on_variation_jump = on_variation_jump
+        self.on_return_mainline = on_return_mainline
         self.on_flip = on_flip
         self.on_exit = on_exit
         self.on_copy_fen = on_copy_fen
@@ -69,11 +76,17 @@ class ReviewPanel(tk.Toplevel):
         self._game: Optional[ReviewGame] = None
         self._game_token: Optional[int] = None
         self._ply = 0
+        self._variation_active = False
+        self._variation_records: list[MoveRecord] = []
+        self._variation_index = 0
+        self._variation_anchor = 0
+        self._variation_signature = None
 
         self.var_source = tk.StringVar(value="尚未载入棋局")
         self.var_step = tk.StringVar(value="第 0 / 0 步")
         self.var_status = tk.StringVar(value="")
         self.var_jump = tk.StringVar(value="0")
+        self.var_variation_title = tk.StringVar(value="")
 
         self._build_ui()
         self.withdraw()
@@ -181,6 +194,7 @@ class ReviewPanel(tk.Toplevel):
 
         list_frame = tk.Frame(self, bg=BG)
         list_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
+        self.list_frame = list_frame
         scroll = tk.Scrollbar(list_frame, orient=tk.VERTICAL)
         self.move_list = tk.Listbox(
             list_frame,
@@ -203,15 +217,69 @@ class ReviewPanel(tk.Toplevel):
         self.move_list.bind("<ButtonRelease-1>", self._on_list_click)
         self.move_list.bind("<Double-Button-1>", self._on_list_click)
 
+        # Variation branch (shown only while studying a deviation from mainline).
+        self.variation_frame = tk.Frame(self, bg=BG)
+        var_header = tk.Frame(self.variation_frame, bg=BG)
+        var_header.pack(fill=tk.X, pady=(0, 2))
+        tk.Label(
+            var_header,
+            textvariable=self.var_variation_title,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            fg="#f87171",
+            bg=BG,
+            anchor="w",
+        ).pack(side=tk.LEFT)
+        self.btn_return_mainline = tk.Button(
+            var_header,
+            text="返回主线",
+            command=self.on_return_mainline,
+            font=("Microsoft YaHei UI", 8),
+            fg="#fecaca",
+            bg="#7f1d1d",
+            activebackground="#991b1b",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=7,
+            pady=1,
+            cursor="hand2",
+            takefocus=0,
+        )
+        self.btn_return_mainline.pack(side=tk.RIGHT)
+        var_list_frame = tk.Frame(self.variation_frame, bg=BG)
+        var_list_frame.pack(fill=tk.BOTH, expand=True)
+        var_scroll = tk.Scrollbar(var_list_frame, orient=tk.VERTICAL)
+        self.variation_list = tk.Listbox(
+            var_list_frame,
+            height=4,
+            bg="#1c1115",
+            fg="#fecaca",
+            selectbackground="#b91c1c",
+            selectforeground="#ffffff",
+            font=("Consolas", 10),
+            activestyle="none",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground="#7f1d1d",
+            highlightcolor="#f87171",
+            yscrollcommand=var_scroll.set,
+            exportselection=False,
+        )
+        var_scroll.config(command=self.variation_list.yview)
+        var_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.variation_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.variation_list.bind("<ButtonRelease-1>", self._on_variation_click)
+
         nav = tk.Frame(self, bg=BG)
         nav.pack(fill=tk.X, padx=12, pady=(0, 5))
-        self.btn_start = self._make_button(nav, "⏮ 开头", lambda: self._jump_edge(0))
+        self.btn_start = self._make_button(nav, "⏮ 开头", lambda: self.on_nav("start"))
         self.btn_start.pack(side=tk.LEFT)
-        self.btn_prev = self._make_button(nav, "◀ 上一步", lambda: self._step(-1))
+        self.btn_prev = self._make_button(nav, "◀ 上一步", lambda: self.on_nav("prev"))
         self.btn_prev.pack(side=tk.LEFT, padx=(4, 0))
-        self.btn_next = self._make_button(nav, "下一步 ▶", lambda: self._step(1))
+        self.btn_next = self._make_button(nav, "下一步 ▶", lambda: self.on_nav("next"))
         self.btn_next.pack(side=tk.LEFT, padx=(4, 0))
-        self.btn_end = self._make_button(nav, "末尾 ⏭", self._jump_end)
+        self.btn_end = self._make_button(nav, "末尾 ⏭", lambda: self.on_nav("end"))
         self.btn_end.pack(side=tk.LEFT, padx=(4, 0))
         self._make_button(nav, "翻转", self.on_flip).pack(side=tk.RIGHT)
 
@@ -321,6 +389,7 @@ class ReviewPanel(tk.Toplevel):
     def set_game(self, game: Optional[ReviewGame], ply: int = 0) -> None:
         self._game = game
         self._ply = ply
+        self._clear_variation_state()
         if game is None:
             self._game_token = None
             self.var_source.set("尚未载入棋局，请点「复盘最近」或导入 PGN / FEN")
@@ -360,6 +429,8 @@ class ReviewPanel(tk.Toplevel):
             self.move_list.insert(tk.END, text)
 
     def set_ply(self, ply: int) -> None:
+        if self._variation_active:
+            self._clear_variation_state()
         total = self._game.total_plies if self._game is not None else 0
         ply = max(0, min(total, int(ply)))
         self._ply = ply
@@ -373,13 +444,88 @@ class ReviewPanel(tk.Toplevel):
         self._update_controls(ply, total)
 
     def _update_controls(self, ply: int, total: int) -> None:
-        start_state = "normal" if ply > 0 and total > 0 else "disabled"
-        prev_state = "normal" if ply > 0 and total > 0 else "disabled"
-        next_state = "normal" if ply < total else "disabled"
-        self.btn_start.configure(state=start_state)
-        self.btn_prev.configure(state=prev_state)
-        self.btn_next.configure(state=next_state)
-        self.btn_end.configure(state=next_state)
+        if self._variation_active:
+            index = self._variation_index
+            line_total = len(self._variation_records)
+        else:
+            index = ply
+            line_total = total
+        edge_state = "normal" if index > 0 and line_total > 0 else "disabled"
+        forward_state = "normal" if index < line_total else "disabled"
+        self.btn_start.configure(state=edge_state)
+        self.btn_prev.configure(state=edge_state)
+        self.btn_next.configure(state=forward_state)
+        self.btn_end.configure(state=forward_state)
+
+    def _clear_variation_state(self) -> None:
+        self._variation_active = False
+        self._variation_records = []
+        self._variation_index = 0
+        self._variation_anchor = 0
+        self._variation_signature = None
+        try:
+            if self.variation_frame.winfo_manager():
+                self.variation_frame.pack_forget()
+            self.variation_list.delete(0, tk.END)
+        except tk.TclError:
+            pass
+
+    def _populate_variation(self) -> None:
+        self.variation_list.delete(0, tk.END)
+        anchor = self._variation_anchor
+        for offset, record in enumerate(self._variation_records, 1):
+            fullmove = (anchor + offset + 1) // 2
+            if record.color == chess.WHITE:
+                text = f"{fullmove}. {record.text}"
+            else:
+                text = f"{fullmove}... {record.text}"
+            self.variation_list.insert(tk.END, text)
+
+    def set_variation(
+        self,
+        records: list[MoveRecord],
+        index: int,
+        anchor: int,
+    ) -> None:
+        """Show a variation line branching from mainline ply ``anchor``."""
+        self._variation_records = list(records or [])
+        self._variation_index = max(0, min(len(self._variation_records), int(index)))
+        self._variation_anchor = max(0, int(anchor))
+        self._variation_active = True
+        total = len(self._variation_records)
+        self.var_variation_title.set(
+            f"变体 · 主线第 {self._variation_anchor} 步起 · {total} 步"
+        )
+        signature = (
+            id(self._game),
+            self._variation_anchor,
+            tuple(record.uci for record in self._variation_records),
+        )
+        if signature != self._variation_signature:
+            self._variation_signature = signature
+            self._populate_variation()
+        if not self.variation_frame.winfo_manager():
+            self.variation_frame.pack(
+                fill=tk.X,
+                padx=12,
+                pady=(0, 6),
+                after=self.list_frame,
+            )
+        try:
+            self.variation_list.selection_clear(0, tk.END)
+            if self._variation_index >= 1:
+                row = self._variation_index - 1
+                self.variation_list.selection_set(row)
+                self.variation_list.activate(row)
+                self.variation_list.see(row)
+        except tk.TclError:
+            pass
+        self.var_step.set(f"变体 {self._variation_index} / {total} 步")
+        self.var_jump.set(str(self._variation_anchor))
+        self._update_controls(
+            self._ply,
+            self._game.total_plies if self._game is not None else 0,
+        )
 
     def set_status(self, text: str, color: Optional[str] = None) -> None:
         self.var_status.set(text)
@@ -403,6 +549,21 @@ class ReviewPanel(tk.Toplevel):
             pass
         self.on_jump(ply)
 
+    def _on_variation_click(self, event=None):
+        if not self._variation_active:
+            return
+        try:
+            selection = self.variation_list.curselection()
+        except tk.TclError:
+            return
+        if not selection:
+            return
+        try:
+            self.parent.focus_set()
+        except Exception:
+            pass
+        self.on_variation_jump(int(selection[0]) + 1)
+
     def _on_jump_entry(self, event=None):
         if self._game is None:
             self.set_status("请先载入一个对局或 FEN")
@@ -420,16 +581,3 @@ class ReviewPanel(tk.Toplevel):
             pass
         self.on_jump(value)
         return "break"
-
-    def _jump_edge(self, ply: int) -> None:
-        if self._game is not None:
-            self.on_jump(ply)
-
-    def _jump_end(self) -> None:
-        if self._game is not None:
-            self.on_jump(self._game.total_plies)
-
-    def _step(self, delta: int) -> None:
-        if self._game is None:
-            return
-        self.on_jump(max(0, min(self._game.total_plies, self._ply + delta)))
