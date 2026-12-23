@@ -26,6 +26,8 @@ class MoveRecord:
     # Optional review annotation (!, !!, ?, ??); empty for live play and
     # variation moves.
     annotation: str = ""
+    # Sandbox edit event (piece deletion/placement or explicit turn switch).
+    is_edit: bool = False
 
     @property
     def text(self) -> str:
@@ -40,6 +42,14 @@ def format_move_lines(
     pending_white: Optional[str] = None
     move_no = 1
     for rec in records:
+        if getattr(rec, "is_edit", False):
+            if pending_white is not None:
+                lines.append(f"{move_no}. {pending_white}")
+                move_no += 1
+                pending_white = None
+            text = rec.text + (rec.annotation if include_annotations else "")
+            lines.append(f"— {text}")
+            continue
         text = rec.text + (rec.annotation if include_annotations else "")
         if rec.color == chess.WHITE:
             if pending_white is None:
@@ -71,6 +81,8 @@ def describe_last_moves(records: List[MoveRecord]) -> Dict[chess.Color, str]:
     """Return a readable description of each side's most recent move."""
     last: Dict[chess.Color, MoveRecord] = {}
     for rec in records:
+        if getattr(rec, "is_edit", False):
+            continue
         last[rec.color] = rec
     out: Dict[chess.Color, str] = {}
     for color in (chess.WHITE, chess.BLACK):

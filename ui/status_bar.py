@@ -482,8 +482,10 @@ class StatusBar(tk.Frame):
                 self.lbl_key_log.pack_forget()
             if self.chk_player_black.winfo_manager():
                 self.chk_player_black.pack_forget()
-            if self.btn_export_record.winfo_manager():
-                self.btn_export_record.pack_forget()
+            # Export is now useful in sandbox too: the separate sandbox
+            # record (moves + edit events) can be saved as a text score.
+            if not self.btn_export_record.winfo_manager():
+                self.btn_export_record.pack(side=tk.RIGHT, padx=(4, 0))
             if not self.sandbox_frame.winfo_manager():
                 self.sandbox_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
         else:

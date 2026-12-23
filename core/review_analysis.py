@@ -139,21 +139,37 @@ def analyze_game_for_annotations(
         ),
     )
     try:
-        board = chess.Board(game.start_fen)
         total = len(moves)
         for index, review_move in enumerate(moves, 1):
             if stop_event is not None and stop_event.is_set():
                 break
+            review_move.annotation = ""
+            review_move.eval_best_cp = None
+            review_move.eval_played_cp = None
+            review_move.eval_loss_cp = None
+            board = None
+            move = None
             try:
+                if review_move.is_edit or not review_move.uci:
+                    raise ValueError("edit event")
+                board = chess.Board(review_move.fen_before)
+                if not board.is_valid():
+                    raise ValueError("invalid position")
                 move = chess.Move.from_uci(review_move.uci)
-            except Exception as exc:
-                raise ValueError(
-                    f"第 {index} 步走法无法分析：{review_move.san or review_move.uci}"
-                ) from exc
-            if move not in board.legal_moves:
-                raise ValueError(
-                    f"第 {index} 步走法无法分析：{review_move.san or review_move.uci}"
-                )
+                if move not in board.legal_moves:
+                    raise ValueError("illegal move")
+            except Exception:
+                # Sandbox edit events / free moves may not be legal chess
+                # moves.  Leave them unannotated instead of aborting the
+                # whole review pass.
+                if on_progress is not None:
+                    try:
+                        on_progress(index, total, "", None)
+                    except Exception:
+                        pass
+                if stop_event is not None and stop_event.is_set():
+                    break
+                continue
 
             infos = engine.analyse(board, limit, multipv=2)
             if isinstance(infos, dict):
@@ -203,7 +219,6 @@ def analyze_game_for_annotations(
             review_move.eval_played_cp = played_cp
             review_move.eval_loss_cp = loss_cp
             review_move.annotation = annotation
-            board.push(move)
             if on_progress is not None:
                 try:
                     on_progress(index, total, annotation, loss_cp)

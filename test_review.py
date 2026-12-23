@@ -7,6 +7,7 @@ import chess
 import chess.pgn
 
 from core.board_state import BoardState
+from core.game_record import format_move_text
 from core.review import (
     ReviewError,
     get_last_game_path,
@@ -66,6 +67,88 @@ class TestReviewModel(unittest.TestCase):
         # The source board is not mutated, so it can be reused for branching.
         self.assertIsNone(board.piece_at(chess.E4))
         self.assertEqual(board.turn, chess.WHITE)
+
+    def test_sandbox_history_records_edits_moves_turn_changes_and_undo(self):
+        state = BoardState()
+        state.toggle_sandbox()
+        state.set_piece(0, 0, None)
+        self.assertEqual(state.get_move_history(), [])
+        self.assertEqual(len(state.get_sandbox_history()), 1)
+        edit = state.get_sandbox_history()[0]
+        self.assertTrue(edit.is_edit)
+        self.assertEqual(edit.san, "删除 a1")
+        # Repeating the same edit is a no-op and must not add another step.
+        state.set_piece(0, 0, None)
+        self.assertEqual(len(state.get_sandbox_history()), 1)
+
+        self.assertTrue(state.move_piece((1, 1), (1, 3)))
+        self.assertEqual(state.get_move_history(), [])
+        self.assertEqual(state.get_sandbox_history()[-1].san, "b4")
+        self.assertFalse(state.get_sandbox_history()[-1].is_edit)
+        self.assertEqual(state.turn, chess.BLACK)
+        self.assertTrue(state.move_piece((4, 6), (4, 4)))
+        self.assertEqual(state.get_sandbox_history()[-1].san, "e5")
+        self.assertEqual(state.turn, chess.WHITE)
+        state.set_turn(chess.BLACK)
+        self.assertTrue(state.get_sandbox_history()[-1].is_edit)
+        self.assertIn("切换走棋方", state.get_sandbox_history()[-1].san)
+        self.assertEqual(len(state.get_sandbox_history()), 4)
+
+        self.assertTrue(state.undo())  # remove turn switch
+        self.assertEqual(state.turn, chess.WHITE)
+        self.assertEqual(len(state.get_sandbox_history()), 3)
+        self.assertTrue(state.undo())  # remove ...e5
+        self.assertEqual(state.turn, chess.BLACK)
+        self.assertEqual(len(state.get_sandbox_history()), 2)
+        self.assertTrue(state.undo())  # remove b4
+        self.assertEqual(state.get_piece(1, 1), "P")
+        self.assertEqual(len(state.get_sandbox_history()), 1)
+        self.assertTrue(state.undo())  # restore a1 rook
+        self.assertEqual(state.get_piece(0, 0), "R")
+        self.assertEqual(state.get_sandbox_history(), [])
+
+    def test_sandbox_record_converts_to_review_and_stays_separate(self):
+        state = BoardState()
+        state.toggle_sandbox()
+        state.set_piece(0, 0, None)
+        self.assertTrue(state.move_piece((6, 0), (5, 2)))
+        self.assertEqual(state.turn, chess.BLACK)
+        state.set_turn(chess.WHITE)
+        records = state.get_sandbox_history()
+        self.assertEqual(len(records), 3)
+        self.assertEqual(state.get_move_history(), [])
+        game = records_to_review_game(
+            records, title="沙盒记录", source_kind="sandbox"
+        )
+        self.assertEqual(game.source_kind, "sandbox")
+        self.assertEqual(game.total_plies, 3)
+        self.assertTrue(game.moves[0].is_edit)
+        self.assertEqual(game.moves[0].san, "删除 a1")
+        self.assertEqual(game.moves[1].san, "Nf3")
+        self.assertTrue(game.moves[2].is_edit)
+        self.assertIn("切换走棋方", game.moves[2].san)
+        self.assertEqual(
+            game.fen_at(3).split()[:4], state.get_fen().split()[:4]
+        )
+        text = format_move_text(game.records_at(3), include_annotations=True)
+        self.assertIn("— 删除 a1", text)
+        self.assertIn("1. Nf3", text)
+        self.assertIn("— 切换走棋方: 白棋", text)
+        # Exiting sandbox switches active notation back to the normal game,
+        # but keeps the sandbox record for a later re-entry/review.
+        state.toggle_sandbox()
+        self.assertEqual(state.get_active_records(), [])
+        self.assertEqual(len(state.get_sandbox_history()), 3)
+
+    def test_normal_move_clears_stale_sandbox_record(self):
+        state = BoardState()
+        state.toggle_sandbox()
+        self.assertTrue(state.move_piece((1, 1), (1, 3)))
+        self.assertEqual(len(state.get_sandbox_history()), 1)
+        state.toggle_sandbox()
+        self.assertTrue(state.move_piece((4, 1), (4, 3)))
+        self.assertEqual(state.get_sandbox_history(), [])
+        self.assertEqual(len(state.get_move_history()), 1)
 
     def test_pgn_import_standard_and_custom_setup(self):
         pgn = (

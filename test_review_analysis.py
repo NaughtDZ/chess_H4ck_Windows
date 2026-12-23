@@ -5,9 +5,10 @@ import unittest
 import chess
 import chess.engine
 
+from core.board_state import BoardState
 from core.game_record import MoveRecord, format_move_lines, format_move_text
 from core.llm_assist import build_position_messages, build_summary_messages
-from core.review import review_game_from_pgn
+from core.review import records_to_review_game, review_game_from_pgn
 from core.review_analysis import (
     analyze_game_for_annotations,
     classify_move_annotation,
@@ -21,9 +22,12 @@ class FakeReviewEngine:
         self.script = script
         self.quit_called = False
         self.calls = []
+        self.position_index = -1
 
     def analyse(self, board, limit, multipv=None, root_moves=None, **kwargs):
-        ply = len(board.move_stack)
+        if root_moves is None:
+            self.position_index += 1
+        ply = self.position_index
         entry = self.script[ply]
         if root_moves is not None:
             played = root_moves[0]
@@ -132,6 +136,36 @@ class TestMoveAnnotations(unittest.TestCase):
         )
         self.assertEqual([m.annotation for m in game.moves], ["", ""])
         self.assertEqual(engine.calls, [])
+
+    def test_sandbox_review_analysis_skips_edits_and_free_moves(self):
+        state = BoardState()
+        state.toggle_sandbox()
+        state.set_piece(0, 0, None)
+        self.assertTrue(state.move_piece((6, 0), (5, 2)))  # legal Nf3
+        self.assertTrue(state.move_piece((0, 7), (7, 0)))  # free, illegal rook move
+        game = records_to_review_game(
+            state.get_sandbox_history(), source_kind="sandbox"
+        )
+        engine = FakeReviewEngine(
+            {0: {"top": [("g1f3", 100), ("d2d4", -200)]}}
+        )
+        progress = []
+        analyze_game_for_annotations(
+            game,
+            on_progress=lambda i, n, ann, loss: progress.append((i, n, ann)),
+            engine=engine,
+            depth=1,
+            time_limit=0.01,
+        )
+        self.assertEqual(
+            [move.annotation for move in game.moves], ["", "!!", ""]
+        )
+        self.assertEqual(len(progress), 3)
+        self.assertEqual(
+            [call[1] for call in engine.calls if call[0] == 0],
+            ["multipv"],
+        )
+        self.assertEqual(len(engine.calls), 1)
 
     def test_move_text_annotations_and_review_prompt_context(self):
         records = [

@@ -40,6 +40,7 @@ class ReviewMove:
     eval_best_cp: Optional[float] = None
     eval_played_cp: Optional[float] = None
     eval_loss_cp: Optional[float] = None
+    is_edit: bool = False
 
 
 @dataclass
@@ -85,6 +86,7 @@ class ReviewGame:
                     fen_before=move.fen_before,
                     fen_after=move.fen_after,
                     annotation=move.annotation,
+                    is_edit=move.is_edit,
                 )
             )
         return result
@@ -148,12 +150,13 @@ def records_to_review_game(
     title: str = "最近对局",
     result: Optional[str] = None,
     saved_at: Optional[str] = None,
+    source_kind: str = "recent",
 ) -> ReviewGame:
     """Build an immutable review game from the normal-play move records."""
     if not records:
         return ReviewGame(
             title=title,
-            source_kind="recent",
+            source_kind=source_kind,
             start_fen=STANDARD_START_FEN,
             moves=[],
             result=result or "*",
@@ -168,6 +171,34 @@ def records_to_review_game(
     moves: List[ReviewMove] = []
     fallback_board = chess.Board(start_fen)
     for index, record in enumerate(records, 1):
+        if getattr(record, "is_edit", False):
+            fen_before = record.fen_before or fallback_board.fen()
+            fen_after = record.fen_after
+            if not fen_after:
+                try:
+                    fen_after = chess.Board(fen_before).fen()
+                except Exception as exc:
+                    raise ReviewError(
+                        f"最近对局第 {index} 个编辑步骤无法复盘：{record.text}"
+                    ) from exc
+            moves.append(
+                ReviewMove(
+                    uci="",
+                    san=record.san or "编辑局面",
+                    from_square=record.from_square or "",
+                    to_square=record.to_square or "",
+                    fen_before=fen_before,
+                    fen_after=fen_after,
+                    piece=record.piece,
+                    color=record.color,
+                    is_edit=True,
+                )
+            )
+            try:
+                fallback_board = chess.Board(fen_after)
+            except Exception:
+                pass
+            continue
         try:
             move = chess.Move.from_uci(record.uci)
         except Exception as exc:
@@ -243,7 +274,7 @@ def records_to_review_game(
             final_result = "*"
     return ReviewGame(
         title=title,
-        source_kind="recent",
+        source_kind=source_kind,
         start_fen=start_fen,
         moves=moves,
         result=final_result,
@@ -428,6 +459,8 @@ def review_game_to_pgn(game: ReviewGame) -> str:
     board = start_board.copy(stack=False)
     node = root
     for review_move in game.moves:
+        if review_move.is_edit or not review_move.uci:
+            break
         try:
             move = chess.Move.from_uci(review_move.uci)
             if move not in board.legal_moves:

@@ -23,7 +23,12 @@ class BoardState:
         # Parallel snapshots of the move record so undo/reset stay in sync
         # with what the export / LLM summary sees.
         self._history_move_snapshots: List[List[MoveRecord]] = []
+        # Sandbox actions have their own record and snapshot stack.  Keeping
+        # them separate means normal-game notation is never mixed with free
+        # moves/edit events, but sandbox sessions can still be reviewed.
+        self._history_sandbox_snapshots: List[List[MoveRecord]] = []
         self.move_history: List[MoveRecord] = []
+        self.sandbox_history: List[MoveRecord] = []
 
         # Internal python-chess board
         self._board = chess.Board()
@@ -102,6 +107,7 @@ class BoardState:
         fen = self.get_fen()
         self.history.append(fen)
         self._history_move_snapshots.append(copy.deepcopy(self.move_history))
+        self._history_sandbox_snapshots.append(copy.deepcopy(self.sandbox_history))
         self.redo_stack.clear()
 
     def get_fen(self) -> str:
@@ -126,6 +132,8 @@ class BoardState:
         """Set piece symbol at (file, rank) in sandbox mode."""
         if self.grid.get((file_idx, rank_idx)) == piece_symbol:
             return
+        old_piece = self.grid.get((file_idx, rank_idx))
+        fen_before = self.get_fen()
         self.save_state()
         self.grid[(file_idx, rank_idx)] = piece_symbol
         self._sync_board_from_grid()
@@ -133,6 +141,24 @@ class BoardState:
         # record in the undo snapshot, but drop the stale score once the
         # sandbox position no longer matches the played game.
         self.move_history.clear()
+        square_name = self.coords_to_algebraic(file_idx, rank_idx)
+        if piece_symbol is None:
+            label = f"删除 {square_name}"
+        else:
+            label = f"放置 {piece_symbol}{square_name}"
+        self.sandbox_history.append(
+            MoveRecord(
+                color=self.turn,
+                from_square="",
+                to_square=square_name,
+                piece=piece_symbol or old_piece or "?",
+                uci="",
+                san=label,
+                fen_before=fen_before,
+                fen_after=self.get_fen(),
+                is_edit=True,
+            )
+        )
 
     def move_piece(
         self,
@@ -223,11 +249,15 @@ class BoardState:
         self._sync_board_from_grid()
         record.fen_after = self.get_fen()
         if self.sandbox_mode:
-            # A free sandbox move makes the played-game record meaningless.
-            # The pre-move snapshot in save_state() lets undo restore it.
+            # Sandbox moves are recorded separately so they can be reviewed.
+            # They invalidate the normal-game record (the board no longer
+            # matches it); undo restores both via the saved snapshot.
             self.move_history.clear()
+            self.sandbox_history.append(record)
         else:
             self.move_history.append(record)
+            # Normal moves change the board, so an old sandbox branch is stale.
+            self.sandbox_history.clear()
         return True
 
     def toggle_turn(self) -> chess.Color:
@@ -238,9 +268,28 @@ class BoardState:
         """Force the side to move to a specific color (sandbox turn switch)."""
         if self.turn == color:
             return self.turn
+        fen_before = self.get_fen()
         self.save_state()
         self.turn = color
         self._board.turn = color
+        if self.sandbox_mode:
+            self.move_history.clear()
+            label = "切换走棋方: 白棋" if color == chess.WHITE else "切换走棋方: 黑棋"
+            self.sandbox_history.append(
+                MoveRecord(
+                    color=color,
+                    from_square="",
+                    to_square="",
+                    piece="",
+                    uci="",
+                    san=label,
+                    fen_before=fen_before,
+                    fen_after=self.get_fen(),
+                    is_edit=True,
+                )
+            )
+        else:
+            self.sandbox_history.clear()
         return self.turn
 
     def toggle_sandbox(self) -> bool:
@@ -271,6 +320,7 @@ class BoardState:
         self.turn = chess.WHITE
         self._sync_grid_from_board()
         self.move_history.clear()
+        self.sandbox_history.clear()
 
     def undo(self) -> bool:
         """Undo last move / restore previous state."""
@@ -288,15 +338,31 @@ class BoardState:
             if self._history_move_snapshots
             else []
         )
+        last_sandbox = (
+            self._history_sandbox_snapshots.pop()
+            if self._history_sandbox_snapshots
+            else []
+        )
         self._board = restored_board
         self.turn = self._board.turn
         self._sync_grid_from_board()
         self.move_history = copy.deepcopy(last_moves)
+        self.sandbox_history = copy.deepcopy(last_sandbox)
         return True
 
     def get_move_history(self) -> List[MoveRecord]:
         """Return a read-only-style copy of the current game record."""
         return copy.deepcopy(self.move_history)
+
+    def get_sandbox_history(self) -> List[MoveRecord]:
+        """Return the separate sandbox action record (moves + edit events)."""
+        return copy.deepcopy(self.sandbox_history)
+
+    def get_active_records(self) -> List[MoveRecord]:
+        """Active notation for the current mode (sandbox or normal game)."""
+        if self.sandbox_mode:
+            return self.get_sandbox_history()
+        return self.get_move_history()
 
     def load_position(
         self,
@@ -316,8 +382,10 @@ class BoardState:
         self._sync_grid_from_board()
         self.history.clear()
         self._history_move_snapshots.clear()
+        self._history_sandbox_snapshots.clear()
         self.redo_stack.clear()
         self.move_history = copy.deepcopy(records or [])
+        self.sandbox_history.clear()
 
     def is_bottom_turn(self) -> bool:
         """Whether it is the player's turn (legacy method name)."""

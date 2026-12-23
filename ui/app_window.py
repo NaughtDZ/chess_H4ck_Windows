@@ -507,10 +507,7 @@ class ChessOverlayApp(tk.Tk):
         if self._review_mode:
             self._review_message("复盘模式下请用复盘面板的「导出 PGN」")
             return
-        if self.board_state.sandbox_mode:
-            self.status_bar.show_key_action("导出", "沙盒模式下不导出棋谱")
-            return
-        records = self.board_state.get_move_history()
+        records = self.board_state.get_active_records()
         if not records:
             self.status_bar.show_key_action("导出", "当前还没有可导出的走法")
             self._set_overlay_hint(
@@ -614,7 +611,9 @@ class ChessOverlayApp(tk.Tk):
         """
         game = self._review_game
         if not self._review_mode or game is None:
-            return self.board_state.get_move_history()
+            # Live normal play uses the normal game record; live sandbox uses
+            # its separate move/edit record.
+            return self.board_state.get_active_records()
         if self._in_review_variation():
             anchor = self._review_variation_anchor or 0
             return game.records_at(anchor) + list(
@@ -719,13 +718,38 @@ class ChessOverlayApp(tk.Tk):
         else:
             source_state = self.board_state
         game: Optional[ReviewGame] = None
-        if not source_state.sandbox_mode:
-            records = source_state.get_move_history()
-            if records:
+        normal_records = source_state.get_move_history()
+        sandbox_records = source_state.get_sandbox_history()
+        if source_state.sandbox_mode:
+            if sandbox_records:
                 try:
-                    game = records_to_review_game(records, title="最近对局")
+                    game = records_to_review_game(
+                        sandbox_records,
+                        title="沙盒记录",
+                        source_kind="sandbox",
+                    )
+                except ReviewError as exc:
+                    print(f"[Review] sandbox game conversion error: {exc}")
+            elif normal_records:
+                try:
+                    game = records_to_review_game(normal_records, title="最近对局")
                 except ReviewError as exc:
                     print(f"[Review] live game conversion error: {exc}")
+        else:
+            if normal_records:
+                try:
+                    game = records_to_review_game(normal_records, title="最近对局")
+                except ReviewError as exc:
+                    print(f"[Review] live game conversion error: {exc}")
+            elif sandbox_records:
+                try:
+                    game = records_to_review_game(
+                        sandbox_records,
+                        title="最近沙盒记录",
+                        source_kind="sandbox",
+                    )
+                except ReviewError as exc:
+                    print(f"[Review] sandbox game conversion error: {exc}")
         if game is None:
             game = load_last_game(get_last_game_path())
         if game is None:
@@ -761,7 +785,7 @@ class ChessOverlayApp(tk.Tk):
         panel.set_game(game, self._review_current_ply)
         panel.set_analysis_state(
             False,
-            "点击「全流程分析」生成走法标注"
+            "可点「全流程分析」"
             if game.moves
             else "FEN 局面无主线走法",
         )
@@ -978,7 +1002,7 @@ class ChessOverlayApp(tk.Tk):
             if annotation in counts:
                 counts[annotation] += 1
         if analyzed == 0:
-            return ""
+            return "无可分析着法"
         return (
             f"完成 !!{counts['!!']} !{counts['!']} "
             f"?{counts['?']} ??{counts['??']}"
@@ -1234,6 +1258,16 @@ class ChessOverlayApp(tk.Tk):
         game = self._review_game
         if game is None:
             self._review_message("请先载入棋局")
+            return
+        if game.source_kind == "sandbox" or any(
+            move.is_edit for move in game.moves
+        ):
+            messagebox.showinfo(
+                "无法导出 PGN",
+                "沙盒记录包含自由移动、删除/放置或换边步骤，无法用标准 PGN 表示。"
+                "可退出复盘到沙盒，用主界面的「导出棋谱」保存文本记录。",
+                parent=self,
+            )
             return
         filename = filedialog.asksaveasfilename(
             parent=self,

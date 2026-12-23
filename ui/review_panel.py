@@ -86,6 +86,7 @@ class ReviewPanel(tk.Toplevel):
         self._variation_anchor = 0
         self._variation_signature = None
         self._analysis_running = False
+        self._mainline_move_numbers = {}
 
         self.var_source = tk.StringVar(value="尚未载入棋局")
         self.var_step = tk.StringVar(value="第 0 / 0 步")
@@ -439,24 +440,43 @@ class ReviewPanel(tk.Toplevel):
     def _source_text(game: ReviewGame) -> str:
         kind_label = {
             "recent": "最近对局",
+            "sandbox": "沙盒记录",
             "pgn": "导入的 PGN",
             "fen": "导入的 FEN 局面",
         }.get(game.source_kind, "棋局")
         result = game.result or "*"
-        return f"{kind_label} · {game.title} · 共 {game.total_plies} 步 · 结果 {result}"
+        title = game.title.strip() if game.title else ""
+        if title and title != kind_label:
+            source_line = f"{kind_label} · {title}"
+        else:
+            source_line = kind_label
+        return f"{source_line} · 共 {game.total_plies} 步 · 结果 {result}"
 
     def _populate_moves(self, game: ReviewGame) -> None:
         self.move_list.delete(0, tk.END)
+        self._mainline_move_numbers = {}
         if game.source_kind == "fen":
             self.move_list.insert(tk.END, "0. FEN 起始局面")
         else:
             self.move_list.insert(tk.END, "0. 起始局面")
+        color_counts = {chess.WHITE: 0, chess.BLACK: 0}
         for index, move in enumerate(game.moves, 1):
-            self.move_list.insert(tk.END, self._move_notation(index, move))
+            if getattr(move, "is_edit", False):
+                self.move_list.insert(tk.END, self._move_notation(index, move))
+                continue
+            color_counts[move.color] += 1
+            fullmove = color_counts[move.color]
+            self._mainline_move_numbers[index] = fullmove
+            self.move_list.insert(
+                tk.END, self._move_notation(index, move, fullmove=fullmove)
+            )
 
     @staticmethod
-    def _move_notation(index: int, move) -> str:
-        fullmove = (index + 1) // 2
+    def _move_notation(index: int, move, fullmove=None) -> str:
+        if getattr(move, "is_edit", False):
+            return f"— {getattr(move, 'san', '') or '编辑局面'}"
+        if fullmove is None:
+            fullmove = (index + 1) // 2
         prefix = f"{fullmove}. " if move.color == chess.WHITE else f"{fullmove}... "
         return f"{prefix}{move.san}{getattr(move, 'annotation', '') or ''}"
 
@@ -480,7 +500,11 @@ class ReviewPanel(tk.Toplevel):
             return
         if ply >= self.move_list.size():
             return
-        text = self._move_notation(ply, self._game.moves[ply - 1])
+        text = self._move_notation(
+            ply,
+            self._game.moves[ply - 1],
+            fullmove=self._mainline_move_numbers.get(ply),
+        )
         self.move_list.delete(ply)
         self.move_list.insert(ply, text)
         if 0 <= self._ply < self.move_list.size():
