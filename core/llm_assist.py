@@ -65,8 +65,15 @@ def _best_move_san(fen: str, uci: Optional[str]) -> Optional[str]:
 def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
     """Build messages for the in-game, single-position evaluation."""
     fen = context.get("fen", "")
+    window_mode = context.get("window_mode")
+    if window_mode == "review":
+        opening_line = "请结合复盘上下文，评价当前局面、当前选中步与前后计划，以及程序推荐的下一步走法。"
+    elif window_mode == "live":
+        opening_line = "请结合最近多步走法，评价当前局面、近期下得怎么样，以及程序推荐的下一步走法。"
+    else:
+        opening_line = "请评价当前局面、上一回合走法，以及程序推荐的下一步走法。"
     lines: List[str] = [
-        "请评价当前局面、上一回合走法，以及程序推荐的下一步走法。",
+        opening_line,
         "",
         f"【当前局面 FEN】{fen}",
         f"【当前走棋方】{context.get('side_to_move', '未知')}",
@@ -76,30 +83,104 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
         lines.append("【注意】当前是沙盒自由摆子模式，局面可能不是正常开局演变而来。")
     if context.get("is_review"):
         lines.append(
-            "【注意】当前处于复盘模式：上面的 FEN 是当前精确局面；最近走法和棋谱只包含"
-            "截至当前步骤的记录，可能来自主线或你正在研究的变体分支，不要猜测未提供的行棋。"
+            "【注意】当前处于复盘模式：上面的 FEN 是当前精确局面；下面的走法窗口只包含"
+            "用户设置的前后步数，可能来自主线或你正在研究的变体分支，不要猜测窗口之外的走法。"
         )
     lines.extend(["", "【棋盘】", context.get("board_ascii", "")])
 
-    # At the initial position there is no previous move at all; omit the
-    # section entirely as requested (instead of sending "无").
-    last_white = context.get("last_white")
-    last_black = context.get("last_black")
-    if last_white or last_black:
-        lines.extend(["", "【最近走法】"])
-        if last_white:
-            lines.append(f"白方最近一步：{last_white}")
-        if last_black:
-            lines.append(f"黑方最近一步：{last_black}")
-    else:
-        lines.append("")
-        if context.get("is_initial_position", True):
-            lines.append("【说明】这是开局阶段，尚无上一回合走法，请不要点评“上一回合”。")
+    if window_mode == "review":
+        before_limit = int(context.get("context_before_limit", 0) or 0)
+        after_limit = int(context.get("context_after_limit", 0) or 0)
+        before_moves = list(context.get("window_before_moves") or [])
+        after_moves = list(context.get("window_after_moves") or [])
+        selected_move = context.get("window_selected_move")
+        current_ply = int(context.get("window_current_ply", 0) or 0)
+        total_plies = int(context.get("window_total_plies", 0) or 0)
+        lines.extend(["", "【复盘上下文】"])
+        lines.append(
+            f"当前选中第 {current_ply} / {total_plies} 步；上面的 FEN 是第 {current_ply} 步走完后的当前局面。"
+        )
+        if selected_move:
+            lines.append(f"当前选中步：{selected_move}")
         else:
+            lines.append("当前选中步：第 0 步（起始局面，尚未走子）")
+        lines.append(
+            f"【选中步之前（最多 {before_limit} 步，不含选中步，按时间顺序）】"
+        )
+        lines.extend(before_moves or ["（没有更早的已记录走法）"])
+        lines.append(
+            f"【选中步之后（最多 {after_limit} 步，当前主线/变体后续，按时间顺序）】"
+        )
+        lines.extend(after_moves or ["（没有更多已记录的后续走法）"])
+        lines.append(
+            "（注意：当前 FEN 是选中步走完后的局面；“之后”的走法是原主线或当前变体已记录的后续，"
+            "仅用于理解计划和后续变化，不代表这些后续着法已经发生。）"
+        )
+        if context.get("review_source_kind") == "sandbox":
             lines.append(
-                "【说明】这是复盘/自定义起始局面，没有提供更早的走法；"
-                "请不要猜测“上一回合”或未给出的历史。"
+                "【说明】当前复盘来自沙盒记录：`— 删除/放置/切换走棋方` 是编辑步骤，"
+                "也属于局面历史；`最近走法` 之外不要猜测未给出的走法。"
             )
+        lines.append("只根据以上窗口和 FEN 分析，不要猜测窗口之外的走法。")
+    elif window_mode == "live":
+        before_limit = int(context.get("context_before_limit", 0) or 0)
+        before_moves = list(context.get("window_before_moves") or [])
+        if before_moves:
+            if context.get("is_sandbox"):
+                window_title = (
+                    f"最近最多 {before_limit} 步沙盒记录"
+                    "（含走子/编辑步骤，截至当前局面，按时间顺序）"
+                )
+            else:
+                window_title = (
+                    f"最近最多 {before_limit} 步走法"
+                    "（截至当前局面，含最后一步，按时间顺序）"
+                )
+            lines.extend(
+                [
+                    "",
+                    f"【{window_title}】",
+                ]
+            )
+            lines.extend(before_moves)
+        elif before_limit == 0 and int(context.get("move_count", 0) or 0) > 0:
+            lines.append("")
+            lines.append(
+                "【说明】用户将 AI 上下文步数设为 0，本次不发送更早走法；"
+                "请只根据当前局面分析，不要猜测历史。"
+            )
+        elif context.get("is_initial_position", True):
+            lines.append("")
+            lines.append(
+                "【说明】这是开局阶段，尚无上一回合走法，请不要点评“上一回合”。"
+            )
+        else:
+            lines.append("")
+            lines.append(
+                "【说明】当前没有已记录的更早走法；请不要猜测“上一回合”或未给出的历史。"
+            )
+    else:
+        # Backward-compatible fallback for callers that only provide the
+        # legacy last_white / last_black fields.
+        last_white = context.get("last_white")
+        last_black = context.get("last_black")
+        if last_white or last_black:
+            lines.extend(["", "【最近走法】"])
+            if last_white:
+                lines.append(f"白方最近一步：{last_white}")
+            if last_black:
+                lines.append(f"黑方最近一步：{last_black}")
+        else:
+            lines.append("")
+            if context.get("is_initial_position", True):
+                lines.append(
+                    "【说明】这是开局阶段，尚无上一回合走法，请不要点评“上一回合”。"
+                )
+            else:
+                lines.append(
+                    "【说明】这是复盘/自定义起始局面，没有提供更早的走法；"
+                    "请不要猜测“上一回合”或未给出的历史。"
+                )
 
     best_uci = context.get("engine_best_move")
     best_san = _best_move_san(fen, best_uci) if best_uci else None
@@ -114,12 +195,27 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
     else:
         lines.append("当前没有可用的推荐走法或评估（可能仍在分析，或已是终局/自定义局面）。")
 
+    if window_mode == "review":
+        move_instruction = (
+            "2. 复盘窗口点评：结合当前选中步与前后走法窗口，评价这一步及前后计划的得失；"
+            "如果窗口里带有 !/!!/?/?? 标注，请结合标注说明，但不要编造未给出的走法。"
+        )
+    elif window_mode == "live":
+        move_instruction = (
+            "2. 最近走法点评：结合最近多步走法评价近期的计划、局势变化和可能的失误；"
+            "如果没有提供最近走法，跳过这一项。"
+        )
+    else:
+        move_instruction = (
+            "2. 上一回合点评：如果上面提供了最近走法，评价其质量与意图；"
+            "如果没有提供最近走法，跳过这一项。"
+        )
     lines.extend(
         [
             "",
             "请按以下结构用中文回答：",
             "1. 局势评估：说明双方优劣势、王的安全、主要计划和关键弱点。",
-            "2. 上一回合点评：如果上面提供了最近走法，评价其质量与意图；如果没有提供最近走法，跳过这一项。",
+            move_instruction,
             "3. 程序推荐走法解析：把推荐走法的原因按【为何现在走】【后续计划】【风险与替代方案】分阶段说明，并给出至少一个合理的替代候选（如存在）。",
             "4. 学习建议：用一两句话总结最值得记住的要点。",
         ]
@@ -406,7 +502,7 @@ def chat_completion(
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json" if stream else "application/json",
-        "User-Agent": "ChessAssistant/2.14",
+        "User-Agent": "ChessAssistant/2.15",
     }
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"

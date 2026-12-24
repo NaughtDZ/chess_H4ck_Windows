@@ -2,7 +2,6 @@
 Unit and integration tests for Chess Assistant modules.
 """
 import os
-import sys
 import json
 import tempfile
 import threading
@@ -345,6 +344,35 @@ class TestLLMConfig(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn("[llm]", text)
 
+    def test_context_window_settings_defaults_roundtrip_and_clamp(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = get_llm_config_path(temp_dir)
+            loaded = load_llm_config(path)
+            self.assertEqual(loaded["context_before"], 6)
+            self.assertEqual(loaded["context_after"], 6)
+
+            save_llm_config(
+                path,
+                {
+                    "context_before": 12,
+                    "context_after": 3,
+                },
+            )
+            loaded = load_llm_config(path)
+            self.assertEqual(loaded["context_before"], 12)
+            self.assertEqual(loaded["context_after"], 3)
+
+            save_llm_config(
+                path,
+                {
+                    "context_before": 999,
+                    "context_after": -5,
+                },
+            )
+            loaded = load_llm_config(path)
+            self.assertEqual(loaded["context_before"], 30)
+            self.assertEqual(loaded["context_after"], 0)
+
 
 class TestLLMPrompts(unittest.TestCase):
     def _context(self, **overrides):
@@ -388,6 +416,87 @@ class TestLLMPrompts(unittest.TestCase):
         self.assertIn("白方最近一步：e4（e2→e4）", user)
         self.assertIn("黑方最近一步：e5（e7→e5）", user)
         self.assertIn("【Stockfish 当前执棋方分析】", user)
+
+    def test_live_prompt_uses_configured_multi_step_window(self):
+        context = self._context(
+            window_mode="live",
+            context_before_limit=3,
+            context_after_limit=2,
+            window_before_moves=["1. e4 e5", "2. Nf3"],
+            window_after_moves=[],
+            window_selected_move=None,
+            window_current_ply=3,
+            window_total_plies=3,
+            move_count=3,
+        )
+        user = build_position_messages(context)[1]["content"]
+        self.assertIn("【最近最多 3 步走法", user)
+        self.assertIn("1. e4 e5", user)
+        self.assertIn("2. Nf3", user)
+        self.assertIn("2. 最近走法点评", user)
+        self.assertNotIn("白方最近一步", user)
+        self.assertNotIn("【复盘上下文】", user)
+
+    def test_live_prompt_explains_zero_step_setting(self):
+        context = self._context(
+            window_mode="live",
+            context_before_limit=0,
+            context_after_limit=6,
+            window_before_moves=[],
+            window_after_moves=[],
+            window_current_ply=3,
+            window_total_plies=3,
+            move_count=3,
+        )
+        user = build_position_messages(context)[1]["content"]
+        self.assertIn("上下文步数设为 0", user)
+        self.assertNotIn("这是开局阶段", user)
+
+    def test_review_prompt_includes_before_selected_and_after_window(self):
+        context = self._context(
+            is_review=True,
+            window_mode="review",
+            context_before_limit=2,
+            context_after_limit=2,
+            window_before_moves=["1. e4 e5", "2. Nf3 Nc6"],
+            window_after_moves=["3... a6", "4. Ba4 Nf6"],
+            window_selected_move="3. Bb5!",
+            window_current_ply=5,
+            window_total_plies=8,
+            move_count=5,
+            review_source_kind="pgn",
+        )
+        user = build_position_messages(context)[1]["content"]
+        self.assertIn("【复盘上下文】", user)
+        self.assertIn("当前选中第 5 / 8 步", user)
+        self.assertIn("当前选中步：3. Bb5!", user)
+        self.assertIn("【选中步之前（最多 2 步", user)
+        self.assertIn("1. e4 e5", user)
+        self.assertIn("2. Nf3 Nc6", user)
+        self.assertIn("【选中步之后（最多 2 步", user)
+        self.assertIn("3... a6", user)
+        self.assertIn("4. Ba4 Nf6", user)
+        self.assertIn("复盘窗口点评", user)
+        self.assertNotIn("白方最近一步", user)
+
+    def test_review_prompt_mentions_sandbox_edit_events(self):
+        context = self._context(
+            is_review=True,
+            review_source_kind="sandbox",
+            window_mode="review",
+            context_before_limit=1,
+            context_after_limit=1,
+            window_before_moves=["— 删除 a1"],
+            window_after_moves=["1... Nf6"],
+            window_selected_move="1. b4",
+            window_current_ply=2,
+            window_total_plies=3,
+            move_count=2,
+        )
+        user = build_position_messages(context)[1]["content"]
+        self.assertIn("来自沙盒记录", user)
+        self.assertIn("编辑步骤", user)
+        self.assertIn("— 删除 a1", user)
 
     def test_summary_prompt_includes_full_score_and_result(self):
         context = self._context(

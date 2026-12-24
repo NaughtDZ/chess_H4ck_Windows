@@ -77,6 +77,45 @@ def format_move_text(
     return "\n".join(format_move_lines(records, include_annotations=include_annotations))
 
 
+def record_move_numbers(records: List[MoveRecord]) -> Dict[int, int]:
+    """Map record index -> chess move number, ignoring sandbox edit events."""
+    counts: Dict[chess.Color, int] = {chess.WHITE: 0, chess.BLACK: 0}
+    numbers: Dict[int, int] = {}
+    for index, rec in enumerate(records):
+        if getattr(rec, "is_edit", False) or rec.color not in counts:
+            continue
+        counts[rec.color] += 1
+        numbers[index] = counts[rec.color]
+    return numbers
+
+
+def format_record_window(
+    records: List[MoveRecord],
+    indices,
+    include_annotations: bool = False,
+) -> List[str]:
+    """Format selected record indices with move numbers from the full line.
+
+    This is used for LLM before/after windows: a slice starting with a black
+    move still displays the correct ``1... Nf6`` number, and sandbox edit
+    events stay as ``— 删除 a1`` lines without consuming a move number.
+    """
+    numbers = record_move_numbers(records)
+    lines: List[str] = []
+    for index in indices:
+        if not isinstance(index, int) or not (0 <= index < len(records)):
+            continue
+        rec = records[index]
+        text = rec.text + (rec.annotation if include_annotations else "")
+        if getattr(rec, "is_edit", False):
+            lines.append(f"— {text}")
+            continue
+        fullmove = numbers.get(index, (index + 1) // 2)
+        prefix = f"{fullmove}. " if rec.color == chess.WHITE else f"{fullmove}... "
+        lines.append(prefix + text)
+    return lines
+
+
 def describe_last_moves(records: List[MoveRecord]) -> Dict[chess.Color, str]:
     """Return a readable description of each side's most recent move."""
     last: Dict[chess.Color, MoveRecord] = {}

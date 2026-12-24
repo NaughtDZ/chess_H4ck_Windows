@@ -10,6 +10,9 @@ from typing import Any, Dict, Optional
 
 CONFIG_FILENAME = ".config.ini"
 SECTION = "llm"
+CONTEXT_STEPS_MIN = 0
+CONTEXT_STEPS_MAX = 30
+CONTEXT_STEPS_DEFAULT = 6
 
 DEFAULTS: Dict[str, Any] = {
     "base_url": "https://api.openai.com/v1",
@@ -18,6 +21,11 @@ DEFAULTS: Dict[str, Any] = {
     "proxy": "",
     "disable_thinking": False,
     "auto": True,
+    # Number of plies sent to the AI.  Before applies to live/sandbox recent
+    # moves and to the moves before a selected review step; after applies to
+    # the moves following a selected review step.
+    "context_before": CONTEXT_STEPS_DEFAULT,
+    "context_after": CONTEXT_STEPS_DEFAULT,
 }
 
 
@@ -42,6 +50,14 @@ def _as_bool(value: str, default: bool) -> bool:
         return default
 
 
+def _as_step_count(value: Any, default: int) -> int:
+    try:
+        number = int(str(value).strip())
+    except Exception:
+        return default
+    return max(CONTEXT_STEPS_MIN, min(CONTEXT_STEPS_MAX, number))
+
+
 def load_llm_config(path: os.PathLike | str) -> Dict[str, Any]:
     """Load settings, falling back to defaults for missing/invalid entries."""
     result = dict(DEFAULTS)
@@ -64,6 +80,12 @@ def load_llm_config(path: os.PathLike | str) -> Dict[str, Any]:
                 parser.get(SECTION, key, fallback=""),
                 bool(DEFAULTS[key]),
             )
+    for key in ("context_before", "context_after"):
+        if parser.has_option(SECTION, key):
+            result[key] = _as_step_count(
+                parser.get(SECTION, key, fallback=""),
+                int(DEFAULTS[key]),
+            )
     return result
 
 
@@ -80,6 +102,18 @@ def save_llm_config(path: os.PathLike | str, settings: Dict[str, Any]) -> None:
         if bool(settings.get("disable_thinking", DEFAULTS["disable_thinking"]))
         else "false",
         "auto": "true" if bool(settings.get("auto", DEFAULTS["auto"])) else "false",
+        "context_before": str(
+            _as_step_count(
+                settings.get("context_before", DEFAULTS["context_before"]),
+                int(DEFAULTS["context_before"]),
+            )
+        ),
+        "context_after": str(
+            _as_step_count(
+                settings.get("context_after", DEFAULTS["context_after"]),
+                int(DEFAULTS["context_after"]),
+            )
+        ),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(path.name + ".tmp")

@@ -7,7 +7,7 @@ import chess
 import chess.pgn
 
 from core.board_state import BoardState
-from core.game_record import format_move_text
+from core.game_record import format_move_text, format_record_window
 from core.review import (
     ReviewError,
     get_last_game_path,
@@ -134,6 +134,14 @@ class TestReviewModel(unittest.TestCase):
         self.assertIn("— 删除 a1", text)
         self.assertIn("1. Nf3", text)
         self.assertIn("— 切换走棋方: 白棋", text)
+        self.assertEqual(
+            format_record_window(records, [1]),
+            ["1. Nf3"],
+        )
+        self.assertEqual(
+            format_record_window(records, [0, 2]),
+            ["— 删除 a1", "— 切换走棋方: 白棋"],
+        )
         # Exiting sandbox switches active notation back to the normal game,
         # but keeps the sandbox record for a later re-entry/review.
         state.toggle_sandbox()

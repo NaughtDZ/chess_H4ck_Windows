@@ -16,6 +16,8 @@ from core.llm_assist import (
     chat_completion,
 )
 from core.llm_config import (
+    CONTEXT_STEPS_MAX,
+    CONTEXT_STEPS_MIN,
     DEFAULTS,
     get_llm_config_path,
     load_llm_config,
@@ -86,6 +88,7 @@ class LLMPanel(tk.Toplevel):
         self._pending_auto = False
         self._last_auto_signature: Optional[tuple] = None
         self._save_job: Optional[str] = None
+        self._context_refresh_job: Optional[str] = None
         self._config_path = get_llm_config_path()
         try:
             loaded_config = load_llm_config(self._config_path)
@@ -117,6 +120,20 @@ class LLMPanel(tk.Toplevel):
         self.var_disable_thinking = tk.BooleanVar(
             value=bool(loaded_config.get("disable_thinking", False))
         )
+        self.var_context_before = tk.StringVar(
+            value=str(
+                loaded_config.get(
+                    "context_before", DEFAULTS["context_before"]
+                )
+            )
+        )
+        self.var_context_after = tk.StringVar(
+            value=str(
+                loaded_config.get(
+                    "context_after", DEFAULTS["context_after"]
+                )
+            )
+        )
         self.var_question = tk.StringVar(value="")
         self.var_status = tk.StringVar(value="就绪：请先填写并核对 API 配置")
         self.var_page_info = tk.StringVar(value="0 / 0")
@@ -131,6 +148,8 @@ class LLMPanel(tk.Toplevel):
             self.var_disable_thinking,
         ):
             var.trace_add("write", self._on_config_changed)
+        for var in (self.var_context_before, self.var_context_after):
+            var.trace_add("write", self._on_context_steps_changed)
         self.withdraw()
         self._poll_results()
 
@@ -180,6 +199,48 @@ class LLMPanel(tk.Toplevel):
         self._add_field(cfg, 1, "API Key", self.var_api_key, show="*")
         self._add_field(cfg, 2, "Model", self.var_model, show=None)
         self._add_field(cfg, 3, "代理(可选)", self.var_proxy, show=None)
+
+        ctx_row = tk.Frame(self, bg=BG)
+        ctx_row.pack(fill=tk.X, padx=12, pady=(0, 2))
+        tk.Label(
+            ctx_row,
+            text="AI 上下文：前",
+            font=("Segoe UI", 8),
+            fg=FG,
+            bg=BG,
+        ).pack(side=tk.LEFT)
+        self.spin_context_before = self._make_spinbox(
+            ctx_row, self.var_context_before
+        )
+        self.spin_context_before.pack(side=tk.LEFT, padx=(0, 3))
+        tk.Label(
+            ctx_row,
+            text="步   复盘后",
+            font=("Segoe UI", 8),
+            fg=FG,
+            bg=BG,
+        ).pack(side=tk.LEFT)
+        self.spin_context_after = self._make_spinbox(
+            ctx_row, self.var_context_after
+        )
+        self.spin_context_after.pack(side=tk.LEFT, padx=(0, 3))
+        tk.Label(
+            ctx_row,
+            text="步",
+            font=("Segoe UI", 8),
+            fg=FG,
+            bg=BG,
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            self,
+            text="前=对弈/沙盒最近步数、复盘选中步之前；后=复盘选中步之后（每步一着，0–30）",
+            font=("Segoe UI", 7),
+            fg=MUTED,
+            bg=BG,
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=404,
+        ).pack(fill=tk.X, padx=12, pady=(0, 4))
 
         actions = tk.Frame(self, bg=BG)
         actions.pack(fill=tk.X, padx=12, pady=(0, 4))
@@ -340,6 +401,27 @@ class LLMPanel(tk.Toplevel):
         return entry
 
     @staticmethod
+    def _make_spinbox(parent, variable: tk.StringVar) -> tk.Spinbox:
+        return tk.Spinbox(
+            parent,
+            from_=CONTEXT_STEPS_MIN,
+            to=CONTEXT_STEPS_MAX,
+            increment=1,
+            width=3,
+            textvariable=variable,
+            font=("Segoe UI", 8),
+            bg=EDIT_BG,
+            fg=FG,
+            insertbackground=FG,
+            buttonbackground="#3f3f46",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=ACCENT,
+            justify="center",
+        )
+
+    @staticmethod
     def _make_button(parent, text: str, command) -> tk.Button:
         return tk.Button(
             parent,
@@ -491,6 +573,47 @@ class LLMPanel(tk.Toplevel):
         self._config_touched = True
         self._schedule_save_config()
 
+    @staticmethod
+    def _parse_context_steps(value: Any, default: int) -> int:
+        try:
+            number = int(str(value).strip())
+        except Exception:
+            return int(default)
+        return max(CONTEXT_STEPS_MIN, min(CONTEXT_STEPS_MAX, number))
+
+    def get_context_steps(self) -> tuple[int, int]:
+        """Return clamped (before, after) plies for the AI context window."""
+        return (
+            self._parse_context_steps(
+                self.var_context_before.get(), int(DEFAULTS["context_before"])
+            ),
+            self._parse_context_steps(
+                self.var_context_after.get(), int(DEFAULTS["context_after"])
+            ),
+        )
+
+    def _on_context_steps_changed(self, *_args) -> None:
+        self._config_touched = True
+        # A window change is a new prompt for the same position.
+        self._last_auto_signature = None
+        self._schedule_save_config()
+        if self._context_refresh_job is not None:
+            try:
+                self.after_cancel(self._context_refresh_job)
+            except Exception:
+                pass
+        try:
+            self._context_refresh_job = self.after(
+                650, self._auto_refresh_after_context_change
+            )
+        except tk.TclError:
+            self._context_refresh_job = None
+
+    def _auto_refresh_after_context_change(self) -> None:
+        self._context_refresh_job = None
+        if self.is_visible() and self.var_auto.get():
+            self._maybe_auto_analyze()
+
     def _schedule_save_config(self) -> None:
         if self._save_job is not None:
             try:
@@ -504,6 +627,7 @@ class LLMPanel(tk.Toplevel):
 
     def _save_config(self) -> bool:
         self._save_job = None
+        context_before, context_after = self.get_context_steps()
         data = {
             "base_url": self.var_base_url.get(),
             "api_key": self.var_api_key.get(),
@@ -511,6 +635,8 @@ class LLMPanel(tk.Toplevel):
             "proxy": self.var_proxy.get(),
             "disable_thinking": bool(self.var_disable_thinking.get()),
             "auto": bool(self.var_auto.get()),
+            "context_before": context_before,
+            "context_after": context_after,
         }
         try:
             save_llm_config(self._config_path, data)
@@ -545,6 +671,13 @@ class LLMPanel(tk.Toplevel):
             context.get("engine_best_move"),
             context.get("engine_eval"),
             context.get("move_count"),
+            context.get("window_mode"),
+            context.get("window_current_ply"),
+            context.get("window_selected_move"),
+            tuple(context.get("window_before_moves") or []),
+            tuple(context.get("window_after_moves") or []),
+            context.get("context_before_limit"),
+            context.get("context_after_limit"),
         )
 
     def _set_status(self, text: str, color: Optional[str] = None) -> None:

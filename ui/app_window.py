@@ -24,8 +24,10 @@ from core.game_record import (
     build_record_text,
     describe_last_moves,
     format_move_text,
+    format_record_window,
 )
 from core.llm_assist import board_ascii
+from core.llm_config import DEFAULTS as LLM_DEFAULTS
 from core.mouse_controller import MouseController
 from core.review import (
     ReviewError,
@@ -550,6 +552,54 @@ class ChessOverlayApp(tk.Tk):
         b = self.board_state
         records = self._current_review_records()
         fen = b.get_fen()
+        before_limit, after_limit = self._llm_context_limits()
+        full_line, current_index, window_mode = self._llm_window_source(records)
+        include_window_annotations = window_mode == "review"
+        if window_mode == "review":
+            selected_index = current_index - 1 if current_index > 0 else None
+            if selected_index is not None and before_limit > 0:
+                before_indices = list(
+                    range(max(0, selected_index - before_limit), selected_index)
+                )
+            else:
+                before_indices = []
+            if after_limit > 0:
+                after_indices = list(
+                    range(
+                        current_index,
+                        min(len(full_line), current_index + after_limit),
+                    )
+                )
+            else:
+                after_indices = []
+            selected_move = (
+                format_record_window(
+                    full_line,
+                    [selected_index],
+                    include_annotations=True,
+                )[0]
+                if selected_index is not None
+                else None
+            )
+        else:
+            selected_move = None
+            if before_limit > 0:
+                before_indices = list(
+                    range(max(0, current_index - before_limit), current_index)
+                )
+            else:
+                before_indices = []
+            after_indices = []
+        before_moves = format_record_window(
+            full_line,
+            before_indices,
+            include_annotations=include_window_annotations,
+        )
+        after_moves = format_record_window(
+            full_line,
+            after_indices,
+            include_annotations=include_window_annotations,
+        )
         game_over = False
         result_text = "未终局"
         try:
@@ -581,6 +631,11 @@ class ChessOverlayApp(tk.Tk):
             player_color_text = "未指定（复盘）"
         else:
             player_color_text = "黑方" if b.player_color == chess.BLACK else "白方"
+        review_source_kind = (
+            self._review_game.source_kind
+            if self._review_mode and self._review_game is not None
+            else None
+        )
         return {
             "fen": fen,
             "side_to_move": "白方" if b.turn == chess.WHITE else "黑方",
@@ -599,7 +654,45 @@ class ChessOverlayApp(tk.Tk):
             "is_sandbox": b.sandbox_mode,
             "is_review": bool(self._review_mode),
             "is_initial_position": is_initial_position,
+            "window_mode": window_mode,
+            "context_before_limit": before_limit,
+            "context_after_limit": after_limit,
+            "window_before_moves": before_moves,
+            "window_after_moves": after_moves,
+            "window_selected_move": selected_move,
+            "window_current_ply": current_index,
+            "window_total_plies": len(full_line),
+            "review_source_kind": review_source_kind,
         }
+
+    def _llm_context_limits(self) -> tuple[int, int]:
+        panel = getattr(self, "llm_panel", None)
+        if panel is not None and hasattr(panel, "get_context_steps"):
+            try:
+                before, after = panel.get_context_steps()
+                return max(0, int(before)), max(0, int(after))
+            except Exception:
+                pass
+        return (
+            int(LLM_DEFAULTS["context_before"]),
+            int(LLM_DEFAULTS["context_after"]),
+        )
+
+    def _llm_window_source(self, prefix_records):
+        """Return (full line, current index, mode) for the AI context window."""
+        if not self._review_mode or self._review_game is None:
+            full_line = list(prefix_records)
+            return full_line, len(full_line), "live"
+        game = self._review_game
+        if self._in_review_variation():
+            anchor = self._review_variation_anchor or 0
+            full_line = game.records_at(anchor) + list(self._review_variation)
+            current_index = anchor + self._review_variation_index
+        else:
+            full_line = game.records_at(game.total_plies)
+            current_index = self._review_current_ply
+        current_index = max(0, min(int(current_index), len(full_line)))
+        return full_line, current_index, "review"
 
     def _current_review_records(self):
         """Return the exact mainline/variation prefix for LLM context.
@@ -642,7 +735,11 @@ class ChessOverlayApp(tk.Tk):
 
     def _notify_llm_analysis_updated(self) -> None:
         panel = getattr(self, "llm_panel", None)
-        if panel is None or not panel.is_visible():
+        if (
+            panel is None
+            or not hasattr(panel, "is_visible")
+            or not panel.is_visible()
+        ):
             return
         try:
             panel.notify_analysis_updated()
