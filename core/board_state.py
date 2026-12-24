@@ -106,8 +106,8 @@ class BoardState:
         """Save current FEN state to history stack."""
         fen = self.get_fen()
         self.history.append(fen)
-        self._history_move_snapshots.append(copy.deepcopy(self.move_history))
-        self._history_sandbox_snapshots.append(copy.deepcopy(self.sandbox_history))
+        self._history_move_snapshots.append(self.move_history.copy())
+        self._history_sandbox_snapshots.append(self.sandbox_history.copy())
         self.redo_stack.clear()
 
     def get_fen(self) -> str:
@@ -174,7 +174,7 @@ class BoardState:
         sandbox mode).  ``next_turn`` overrides the default turn toggle, which
         lets normal play set the turn from the color of the piece that moved.
         """
-        if from_sq == to_sq:
+        if from_sq == to_sq or to_sq not in self.grid:
             return False
 
         piece = self.grid.get(from_sq)
@@ -203,7 +203,7 @@ class BoardState:
         san: Optional[str] = None
         try:
             move = chess.Move.from_uci(uci)
-            if move in pre_board.legal_moves:
+            if pre_board.is_valid() and move in pre_board.legal_moves:
                 san = pre_board.san(move)
         except Exception:
             pass
@@ -221,32 +221,23 @@ class BoardState:
 
         self.save_state()
 
-        # Handle castling movement visually if king moves 2 squares horizontally
-        if piece == 'K' and from_sq == (4, 0):
-            if to_sq == (6, 0) and self.grid.get((7, 0)) == 'R':  # O-O
-                self.grid[(5, 0)] = 'R'
-                self.grid[(7, 0)] = None
-            elif to_sq == (2, 0) and self.grid.get((0, 0)) == 'R':  # O-O-O
-                self.grid[(3, 0)] = 'R'
-                self.grid[(0, 0)] = None
-        elif piece == 'k' and from_sq == (4, 7):
-            if to_sq == (6, 7) and self.grid.get((7, 7)) == 'r':  # o-o
-                self.grid[(5, 7)] = 'r'
-                self.grid[(7, 7)] = None
-            elif to_sq == (2, 7) and self.grid.get((0, 7)) == 'r':  # o-o-o
-                self.grid[(3, 7)] = 'r'
-                self.grid[(0, 7)] = None
-
-        # Standard movement
-        self.grid[from_sq] = None
-        self.grid[to_sq] = dest_piece
-
-        if next_turn is not None:
-            self.turn = next_turn
-        elif auto_switch_turn:
-            self.turn = not self.turn
-
-        self._sync_board_from_grid()
+        # A legal move changes more than the two visible squares. Keep the
+        # engine's castling rights, en passant target and move clocks intact.
+        if san is not None:
+            if pre_board.is_en_passant(move):
+                record.captured = 'p' if pre_board.turn else 'P'
+            pre_board.push(move)
+            self._board = pre_board
+        else:
+            # Free placement is not castling, even if a king moves two files.
+            self.grid[from_sq] = None
+            self.grid[to_sq] = dest_piece
+            self._sync_board_from_grid()
+        desired = next_turn if next_turn is not None else (not self.turn if auto_switch_turn else self.turn)
+        if self._board.turn != desired:
+            self._board.turn = desired
+            self._board.ep_square = None
+        self._sync_grid_from_board()
         record.fen_after = self.get_fen()
         if self.sandbox_mode:
             # Sandbox moves are recorded separately so they can be reviewed.
@@ -272,6 +263,7 @@ class BoardState:
         self.save_state()
         self.turn = color
         self._board.turn = color
+        self._board.ep_square = None
         if self.sandbox_mode:
             self.move_history.clear()
             label = "切换走棋方: 白棋" if color == chess.WHITE else "切换走棋方: 黑棋"

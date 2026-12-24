@@ -4,6 +4,7 @@ Manages window lifecycle, frameless top-level overlay, dragging, resizing,
 keyboard shortcut dispatch, transparency control, and links UI with the core
 engine analysis workers and mouse controller.
 """
+import copy
 import ctypes
 import os
 import queue
@@ -885,6 +886,7 @@ class ChessOverlayApp(tk.Tk):
         self._set_review_ply(start_ply)
         panel = self._ensure_review_panel()
         panel.set_game(game, self._review_current_ply)
+        panel.set_progress(0, 0)
         panel.set_analysis_state(
             False,
             "可点「全流程分析」"
@@ -1133,17 +1135,18 @@ class ChessOverlayApp(tk.Tk):
         self._review_analysis_stop = stop_event
         self._review_analysis_running = True
         for move in game.moves:
-            move.annotation = ""
+            move.annotation = move.imported_annotation
             move.eval_best_cp = None
             move.eval_played_cp = None
             move.eval_loss_cp = None
         panel = self._ensure_review_panel()
+        panel.set_progress(0, len(game.moves))
         panel.refresh_move_list()
         panel.set_analysis_state(True, f"预分析 0/{len(game.moves)}")
         self._review_message("正在后台预分析全流程…")
         worker = threading.Thread(
             target=self._review_analysis_worker,
-            args=(job_id, game, stop_event),
+            args=(job_id, copy.deepcopy(game), stop_event),
             daemon=True,
         )
         self._review_analysis_thread = worker
@@ -1162,8 +1165,7 @@ class ChessOverlayApp(tk.Tk):
                     job_id,
                     index,
                     total,
-                    annotation,
-                    loss_cp,
+                    game.moves[index - 1],
                 )
             )
 
@@ -1851,14 +1853,18 @@ class ChessOverlayApp(tk.Tk):
                             from_coords, to_coords, from_sq, to_sq
                         )
                 elif kind == "review_analysis_progress":
-                    _, job_id, index, total, annotation, loss_cp = event
+                    _, job_id, index, total, result = event
                     if (
                         job_id != self._review_analysis_job_id
                         or not self._review_mode
                         or self._review_game is None
                     ):
                         continue
+                    if result.imported_annotation:
+                        result.annotation = result.imported_annotation
+                    self._review_game.moves[index - 1] = result
                     if self.review_panel is not None:
+                        self.review_panel.set_progress(index, total)
                         self.review_panel.update_move_annotation(index)
                         self.review_panel.set_analysis_state(
                             True, f"预分析 {index}/{total}"
@@ -1874,7 +1880,6 @@ class ChessOverlayApp(tk.Tk):
                     self._review_analysis_stop = None
                     self._review_analysis_thread = None
                     if self.review_panel is not None:
-                        self.review_panel.refresh_move_list()
                         if stopped:
                             self.review_panel.set_analysis_state(
                                 False, "预分析已停止"
@@ -1882,7 +1887,7 @@ class ChessOverlayApp(tk.Tk):
                         else:
                             summary = self._review_analysis_summary(self._review_game)
                             self.review_panel.set_analysis_state(False, summary)
-                            self._review_message(f"预分析完成：{summary}")
+                            self._review_message(f"预分析{summary}")
                 elif kind == "review_analysis_error":
                     _, job_id, error = event
                     if (

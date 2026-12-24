@@ -26,13 +26,13 @@ from core.llm_config import (
 from ui.markdown_render import configure_markdown_tags, render_markdown
 
 
-BG = config.COLOR_STATUS_BG
+BG = "#101a2a"
 FG = config.COLOR_STATUS_TEXT
-MUTED = config.COLOR_STATUS_MUTED
-ACCENT = config.COLOR_STATUS_ACCENT
+MUTED = "#acbdd1"
+ACCENT = "#5eead4"
 WARNING = config.COLOR_STATUS_WARNING
-EDIT_BG = "#27272a"
-BORDER = "#3f3f46"
+EDIT_BG = "#19283c"
+BORDER = "#334963"
 
 PLACEHOLDER_TEXT = """## 暂无 AI 输出
 
@@ -50,7 +50,7 @@ PLACEHOLDER_TEXT = """## 暂无 AI 输出
 class LLMPanel(tk.Toplevel):
     """A side panel that talks to an OpenAI-compatible chat API."""
 
-    PANEL_WIDTH = 430
+    PANEL_WIDTH = 456
 
     def __init__(
         self,
@@ -245,6 +245,7 @@ class LLMPanel(tk.Toplevel):
             wraplength=404,
         ).pack(fill=tk.X, padx=12, pady=(0, 4))
 
+        self._make_button(ctx_row, "预览发送内容", self._preview_context).pack(side=tk.RIGHT)
         actions = tk.Frame(self, bg=BG)
         actions.pack(fill=tk.X, padx=12, pady=(0, 4))
         self.chk_auto = self._make_check(
@@ -283,7 +284,7 @@ class LLMPanel(tk.Toplevel):
             insertbackground=FG,
             selectbackground="#334155",
             wrap="word",
-            height=8,
+            height=2,
             font=("Microsoft YaHei UI", 9),
             padx=8,
             pady=8,
@@ -426,23 +427,14 @@ class LLMPanel(tk.Toplevel):
 
     @staticmethod
     def _make_button(parent, text: str, command) -> tk.Button:
+        primary = text in {"分析当前局面", "全流程分析", "发送", "下一步 ▶"}
         return tk.Button(
-            parent,
-            text=text,
-            command=command,
-            font=("Segoe UI", 8),
-            fg=FG,
-            bg="#3f3f46",
-            activebackground="#52525b",
-            activeforeground=FG,
-            disabledforeground="#52525b",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            padx=3,
-            pady=1,
-            cursor="hand2",
-            takefocus=0,
+            parent, text=text, command=command, font=("Microsoft YaHei UI", 8),
+            bg="#126966" if primary else "#28394f", fg="#f1f5f9",
+            activebackground="#0f857d" if primary else "#385572",
+            activeforeground="white", disabledforeground="#92a3b8",
+            relief="flat", bd=0, highlightthickness=0,
+            padx=6, pady=3, cursor="hand2", takefocus=0,
         )
 
     @staticmethod
@@ -948,6 +940,26 @@ class LLMPanel(tk.Toplevel):
             return
         if self._start_position_request(context, mark_auto=True):
             self._last_auto_signature = signature
+
+    def _preview_context(self):
+        """Read only the prompt; never call the network or append a chat page."""
+        self._normalize_steps()
+        messages = build_position_messages(self.context_provider())
+        dialog = tk.Toplevel(self)
+        dialog.title("局面点评预览 · 仅本地，未发送")
+        dialog.transient(self)
+        dialog.configure(bg=BG)
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        self._make_button(dialog, "关闭预览", dialog.destroy).pack(side=tk.BOTTOM, pady=8)
+        scroll = tk.Scrollbar(dialog)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        body = tk.Text(dialog, width=64, height=24, wrap="char", font=("Microsoft YaHei UI", 9),
+                       bg=BG, fg=FG, padx=14, pady=12, relief="flat", yscrollcommand=scroll.set)
+        scroll.configure(command=body.yview)
+        body.pack(fill=tk.BOTH, expand=True)
+        body.insert("1.0", "\n\n".join(item["content"] for item in messages))
+        body.configure(state="disabled")
+        body.focus_set()
 
     def _on_manual_analyze(self) -> None:
         self._normalize_steps()

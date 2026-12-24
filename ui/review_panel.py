@@ -11,19 +11,19 @@ from core.game_record import MoveRecord, record_move_numbers, format_record_wind
 from core.review import ReviewGame
 
 
-BG = config.COLOR_STATUS_BG
+BG = "#101a2a"
 FG = config.COLOR_STATUS_TEXT
-MUTED = config.COLOR_STATUS_MUTED
-ACCENT = config.COLOR_STATUS_ACCENT
+MUTED = "#acbdd1"
+ACCENT = "#5eead4"
 WARNING = config.COLOR_STATUS_WARNING
 EDIT_BG = "#111827"
-BORDER = "#3f3f46"
+BORDER = "#334963"
 
 
 class ReviewPanel(tk.Toplevel):
     """A companion window showing the loaded game's move list and controls."""
 
-    PANEL_WIDTH = 390
+    PANEL_WIDTH = 416
 
     def __init__(
         self,
@@ -102,23 +102,14 @@ class ReviewPanel(tk.Toplevel):
     # Layout
     # ------------------------------------------------------------------
     def _make_button(self, parent, text: str, command) -> tk.Button:
+        primary = text in {"分析当前局面", "全流程分析", "发送", "下一步 ▶"}
         return tk.Button(
-            parent,
-            text=text,
-            command=command,
-            font=("Microsoft YaHei UI", 8),
-            fg=FG,
-            bg="#3f3f46",
-            activebackground="#52525b",
-            activeforeground=FG,
-            disabledforeground="#71717a",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            padx=7,
-            pady=3,
-            cursor="hand2",
-            takefocus=0,
+            parent, text=text, command=command, font=("Microsoft YaHei UI", 8),
+            bg="#126966" if primary else "#28394f", fg="#f1f5f9",
+            activebackground="#0f857d" if primary else "#385572",
+            activeforeground="white", disabledforeground="#92a3b8",
+            relief="flat", bd=0, highlightthickness=0,
+            padx=6, pady=3, cursor="hand2", takefocus=0,
         )
 
     def _build_ui(self) -> None:
@@ -126,7 +117,7 @@ class ReviewPanel(tk.Toplevel):
         header.pack(fill=tk.X, padx=12, pady=(10, 4))
         tk.Label(
             header,
-            text="复盘模式",
+            text="棋局复盘",
             font=("Segoe UI", 12, "bold"),
             fg=FG,
             bg=BG,
@@ -220,15 +211,19 @@ class ReviewPanel(tk.Toplevel):
             anchor="w",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
 
+        track = tk.Frame(self, height=4, bg="#263852")
+        track.pack(fill=tk.X, padx=12, pady=(0, 8))
+        self.progress = tk.Frame(track, bg=ACCENT)
+        self.progress.place(x=0, y=0, relwidth=0, relheight=1)
         list_frame = tk.Frame(self, bg=BG)
         list_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
         self.list_frame = list_frame
         scroll = tk.Scrollbar(list_frame, orient=tk.VERTICAL)
         self.move_list = tk.Listbox(
-            list_frame,
+            list_frame, height=2,
             bg=EDIT_BG,
             fg=FG,
-            selectbackground="#b45309",
+            selectbackground="#136963",
             selectforeground="#ffffff",
             font=("Consolas", 10),
             activestyle="none",
@@ -243,7 +238,7 @@ class ReviewPanel(tk.Toplevel):
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.move_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.move_list.bind("<ButtonRelease-1>", self._on_list_click)
-        self.move_list.bind("<Double-Button-1>", self._on_list_click)
+        self.move_list.bind("<Return>", self._on_list_click)
 
         # Variation branch (shown only while studying a deviation from mainline).
         self.variation_frame = tk.Frame(self, bg=BG)
@@ -280,7 +275,7 @@ class ReviewPanel(tk.Toplevel):
         var_scroll = tk.Scrollbar(var_list_frame, orient=tk.VERTICAL)
         self.variation_list = tk.Listbox(
             var_list_frame,
-            height=4,
+            height=3,
             bg="#1c1115",
             fg="#fecaca",
             selectbackground="#b91c1c",
@@ -309,10 +304,13 @@ class ReviewPanel(tk.Toplevel):
         self.btn_next.pack(side=tk.LEFT, padx=(4, 0))
         self.btn_end = self._make_button(nav, "末尾 ⏭", lambda: self.on_nav("end"))
         self.btn_end.pack(side=tk.LEFT, padx=(4, 0))
-        self._make_button(nav, "翻转", self.on_flip).pack(side=tk.RIGHT)
+        for button in (self.btn_start, self.btn_prev, self.btn_next, self.btn_end):
+            button.pack_configure(fill=tk.X, expand=True)
 
         tools = tk.Frame(self, bg=BG)
         tools.pack(fill=tk.X, padx=12, pady=(0, 4))
+        self._make_button(tools, "翻转", self.on_flip).pack(side=tk.LEFT, padx=(0, 5))
+        self._make_button(tools, "下个失误", self._jump_mistake).pack(side=tk.RIGHT)
         self._make_button(tools, "复制 FEN", self.on_copy_fen).pack(side=tk.LEFT)
         self._make_button(tools, "导出 PGN", self.on_export_pgn).pack(
             side=tk.LEFT, padx=(5, 0)
@@ -466,6 +464,29 @@ class ReviewPanel(tk.Toplevel):
             self.move_list.insert(
                 tk.END, self._move_notation(index, move, fullmove=fullmove)
             )
+            self._tint(index)
+
+    def set_progress(self, done, total):
+        self.progress.place_configure(relwidth=done / total if total else 0)
+
+    def _jump_mistake(self):
+        if not self._game:
+            self.set_status("请先载入棋谱")
+            return
+        if self._variation_active:
+            self.set_status("请先返回主线，以免丢失当前变体")
+            return
+        errors = [i for i, m in enumerate(self._game.moves, 1) if m.annotation in ("?", "??")]
+        if not errors:
+            self.set_status("暂未发现失误标记，可先运行全流程分析")
+            return
+        self.on_jump(next((i for i in errors if i > self._ply), errors[0]))
+
+    def _tint(self, ply):
+        move = self._game.moves[ply - 1]
+        colors = {"!!": "#5eead4", "!": "#86efac", "?": "#fdba74", "??": "#ff8595"}
+        color = colors.get(move.annotation, MUTED if move.is_edit else FG)
+        self.move_list.itemconfigure(ply, fg=color, bg="#17253a" if ply % 2 else "#132035")
 
     @staticmethod
     def _move_notation(index: int, move, fullmove=None) -> str:
@@ -480,7 +501,9 @@ class ReviewPanel(tk.Toplevel):
         """Rebuild the mainline list (e.g. after annotations or a re-analysis)."""
         if self._game is None:
             return
+        top = self.move_list.yview()[0]
         self._populate_moves(self._game)
+        self.move_list.yview_moveto(top)
         if 0 <= self._ply < self.move_list.size():
             self.move_list.selection_clear(0, tk.END)
             self.move_list.selection_set(self._ply)
@@ -501,12 +524,17 @@ class ReviewPanel(tk.Toplevel):
             self._game.moves[ply - 1],
             fullmove=self._mainline_move_numbers.get(ply),
         )
+        if self.move_list.get(ply) == text:
+            return
+        top = self.move_list.yview()[0]
+        selected = self.move_list.selection_includes(ply)
         self.move_list.delete(ply)
         self.move_list.insert(ply, text)
-        if 0 <= self._ply < self.move_list.size():
-            self.move_list.selection_clear(0, tk.END)
-            self.move_list.selection_set(self._ply)
-            self.move_list.activate(self._ply)
+        self._tint(ply)
+        if selected:
+            self.move_list.selection_set(ply)
+            self.move_list.activate(ply)
+        self.move_list.yview_moveto(top)
 
     def set_analysis_state(self, running: bool, text: str = "") -> None:
         """Reflect background full-game analysis progress in the panel."""

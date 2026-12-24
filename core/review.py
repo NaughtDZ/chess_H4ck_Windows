@@ -41,6 +41,7 @@ class ReviewMove:
     eval_played_cp: Optional[float] = None
     eval_loss_cp: Optional[float] = None
     is_edit: bool = False
+    imported_annotation: str = ""
 
 
 @dataclass
@@ -299,19 +300,24 @@ def review_game_from_pgn(
         board = game.board()
     except Exception as exc:
         raise ReviewError(f"PGN 起始局面无效：{exc}") from exc
-    if board is None:
+    if board is None or not board.is_valid():
         raise ReviewError("PGN 起始局面无效")
     start_fen = board.fen()
     moves: List[ReviewMove] = []
     try:
-        for index, move in enumerate(game.mainline_moves(), 1):
+        for index, node in enumerate(game.mainline(), 1):
+            move = node.move
             try:
+                if move not in board.legal_moves:
+                    raise ValueError("非法着法")
                 moves.append(_review_move_from_board(board, move))
+                moves[-1].annotation = next((v for k, v in QUALITY_NAGS.items() if k in node.nags), "")
+                moves[-1].imported_annotation = moves[-1].annotation
             except Exception as exc:
                 raise ReviewError(f"PGN 第 {index} 步无法解析：{exc}") from exc
     except ReviewError:
         raise
-    if not moves and game.errors:
+    if game.errors:
         first_error = "；".join(str(err) for err in game.errors[:2])
         raise ReviewError(f"PGN 解析失败：{first_error}")
 
@@ -441,6 +447,9 @@ def get_last_game_path(app_dir: Optional[os.PathLike | str] = None) -> Path:
     return Path(__file__).resolve().parent.parent / LAST_GAME_FILENAME
 
 
+QUALITY_NAGS = {1: "!", 2: "?", 3: "!!", 4: "??"}
+
+
 def review_game_to_pgn(game: ReviewGame) -> str:
     """Serialize the mainline of a review game to PGN text."""
     root = chess.pgn.Game()
@@ -458,15 +467,14 @@ def review_game_to_pgn(game: ReviewGame) -> str:
         root.setup(start_board)
     board = start_board.copy(stack=False)
     node = root
-    for review_move in game.moves:
-        if review_move.is_edit or not review_move.uci:
-            break
+    for index, review_move in enumerate(game.moves, 1):
         try:
             move = chess.Move.from_uci(review_move.uci)
-            if move not in board.legal_moves:
-                break
-            node = node.add_variation(move)
-            board.push(move)
-        except Exception:
-            break
+            if review_move.is_edit or move not in board.legal_moves:
+                raise ValueError("非法着法")
+        except ValueError as exc:
+            raise ReviewError(f"第 {index} 步无法表示为 PGN，请改用文本导出。") from exc
+        node = node.add_variation(move)
+        node.nags.update(k for k, v in QUALITY_NAGS.items() if v == review_move.annotation)
+        board.push(move)
     return str(root).rstrip() + "\n"
