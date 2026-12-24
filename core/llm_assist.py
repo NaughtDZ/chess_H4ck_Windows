@@ -88,6 +88,8 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
         )
     lines.extend(["", "【棋盘】", context.get("board_ascii", "")])
 
+    if context.get("window_start_fen"):
+        lines.append(f"【所给历史第一步之前的 FEN】{context['window_start_fen']}")
     if window_mode == "review":
         before_limit = int(context.get("context_before_limit", 0) or 0)
         after_limit = int(context.get("context_after_limit", 0) or 0)
@@ -97,6 +99,8 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
         current_ply = int(context.get("window_current_ply", 0) or 0)
         total_plies = int(context.get("window_total_plies", 0) or 0)
         lines.extend(["", "【复盘上下文】"])
+        anchor = context.get("variation_anchor")
+        lines.append("线路：原主线" if anchor is None else f"线路：主线第 {anchor} 步后接临时变体，分支不是原局实战。")
         lines.append(
             f"当前选中第 {current_ply} / {total_plies} 步；上面的 FEN 是第 {current_ply} 步走完后的当前局面。"
         )
@@ -107,11 +111,11 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
         lines.append(
             f"【选中步之前（最多 {before_limit} 步，不含选中步，按时间顺序）】"
         )
-        lines.extend(before_moves or ["（没有更早的已记录走法）"])
+        lines.extend(before_moves or ["（设置为 0，不提供前文）" if not before_limit else "（没有更早的已记录走法）"])
         lines.append(
             f"【选中步之后（最多 {after_limit} 步，当前主线/变体后续，按时间顺序）】"
         )
-        lines.extend(after_moves or ["（没有更多已记录的后续走法）"])
+        lines.extend(after_moves or ["（设置为 0，不提供后续）" if not after_limit else "（没有更多已记录的后续走法）"])
         lines.append(
             "（注意：当前 FEN 是选中步走完后的局面；“之后”的走法是原主线或当前变体已记录的后续，"
             "仅用于理解计划和后续变化，不代表这些后续着法已经发生。）"
@@ -183,6 +187,10 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
                 )
 
     best_uci = context.get("engine_best_move")
+    if context.get("game_over"):
+        best_uci = None
+        lines[0] = "当前为终局，请结合提供的记录分析胜负或和棋原因，不要推荐下一步。"
+        lines.append(f"【终局结果】{context.get('result_text', '未知')}")
     best_san = _best_move_san(fen, best_uci) if best_uci else None
     eval_str = context.get("engine_eval") or "尚未给出"
     lines.extend(["", "【Stockfish 当前执棋方分析】"])
@@ -216,7 +224,7 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
             "请按以下结构用中文回答：",
             "1. 局势评估：说明双方优劣势、王的安全、主要计划和关键弱点。",
             move_instruction,
-            "3. 程序推荐走法解析：把推荐走法的原因按【为何现在走】【后续计划】【风险与替代方案】分阶段说明，并给出至少一个合理的替代候选（如存在）。",
+            "3. 程序推荐走法解析：把推荐走法的原因按【为何现在走】【后续计划】【风险与替代方案】分阶段说明，并给出至少一个合理的替代候选（如存在）。" if best_uci else "3. 暂无引擎推荐，不要编造评分或推荐。",
             "4. 学习建议：用一两句话总结最值得记住的要点。",
         ]
     )

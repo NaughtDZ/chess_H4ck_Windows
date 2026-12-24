@@ -88,7 +88,6 @@ class LLMPanel(tk.Toplevel):
         self._pending_auto = False
         self._last_auto_signature: Optional[tuple] = None
         self._save_job: Optional[str] = None
-        self._context_refresh_job: Optional[str] = None
         self._config_path = get_llm_config_path()
         try:
             loaded_config = load_llm_config(self._config_path)
@@ -96,6 +95,7 @@ class LLMPanel(tk.Toplevel):
             loaded_config = dict(DEFAULTS)
         self._config_touched = (
             self._config_path.exists()
+            and any(loaded_config[k] != DEFAULTS[k] for k in ("base_url", "model", "api_key", "proxy"))
             and bool(str(loaded_config.get("base_url", "")).strip())
             and bool(str(loaded_config.get("model", "")).strip())
         )
@@ -150,6 +150,9 @@ class LLMPanel(tk.Toplevel):
             var.trace_add("write", self._on_config_changed)
         for var in (self.var_context_before, self.var_context_after):
             var.trace_add("write", self._on_context_steps_changed)
+        for spin in (self.spin_context_before, self.spin_context_after):
+            spin.bind("<FocusOut>", self._normalize_steps)
+            spin.bind("<Return>", self._normalize_steps)
         self.withdraw()
         self._poll_results()
 
@@ -593,26 +596,13 @@ class LLMPanel(tk.Toplevel):
         )
 
     def _on_context_steps_changed(self, *_args) -> None:
-        self._config_touched = True
-        # A window change is a new prompt for the same position.
-        self._last_auto_signature = None
         self._schedule_save_config()
-        if self._context_refresh_job is not None:
-            try:
-                self.after_cancel(self._context_refresh_job)
-            except Exception:
-                pass
-        try:
-            self._context_refresh_job = self.after(
-                650, self._auto_refresh_after_context_change
-            )
-        except tk.TclError:
-            self._context_refresh_job = None
 
-    def _auto_refresh_after_context_change(self) -> None:
-        self._context_refresh_job = None
-        if self.is_visible() and self.var_auto.get():
-            self._maybe_auto_analyze()
+    def _normalize_steps(self, event=None) -> None:
+        fields = (self.var_context_before, self.var_context_after)
+        for var, value in zip(fields, self.get_context_steps()):
+            if var.get() != str(value):
+                var.set(str(value))
 
     def _schedule_save_config(self) -> None:
         if self._save_job is not None:
@@ -677,7 +667,7 @@ class LLMPanel(tk.Toplevel):
             tuple(context.get("window_before_moves") or []),
             tuple(context.get("window_after_moves") or []),
             context.get("context_before_limit"),
-            context.get("context_after_limit"),
+            context.get("context_after_limit") if context.get("is_review") else None,
         )
 
     def _set_status(self, text: str, color: Optional[str] = None) -> None:
@@ -960,6 +950,7 @@ class LLMPanel(tk.Toplevel):
             self._last_auto_signature = signature
 
     def _on_manual_analyze(self) -> None:
+        self._normalize_steps()
         self._config_touched = True
         if self._busy:
             self._set_status("已有请求进行中，请稍候…", WARNING)
@@ -976,10 +967,8 @@ class LLMPanel(tk.Toplevel):
         if not context:
             self._set_status("当前没有可分析的局面", WARNING)
             return
-        if context.get("game_over"):
-            self._set_status("对局已结束，请用「总结全局棋谱」", MUTED)
-            return
-        if not context.get("engine_best_move"):
+        if not (context.get("is_review") or context.get("is_sandbox")
+                or context.get("game_over") or context.get("engine_best_move")):
             self._set_status("等待 Stockfish 完成当前局面分析，请稍后再试", MUTED)
             return
         if self._start_position_request(context, mark_auto=True):

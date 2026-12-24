@@ -655,6 +655,11 @@ class ChessOverlayApp(tk.Tk):
             "is_review": bool(self._review_mode),
             "is_initial_position": is_initial_position,
             "window_mode": window_mode,
+            "variation_anchor": self._review_variation_anchor if self._review_mode else None,
+            "window_start_fen": (
+                full_line[before_indices[0]].fen_before if before_indices
+                else full_line[current_index - 1].fen_before if selected_move else None
+            ),
             "context_before_limit": before_limit,
             "context_after_limit": after_limit,
             "window_before_moves": before_moves,

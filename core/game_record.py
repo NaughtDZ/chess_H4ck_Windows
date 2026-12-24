@@ -39,35 +39,17 @@ def format_move_lines(
 ) -> List[str]:
     """Format moves as standard numbered lines, e.g. ``1. e4 e5``."""
     lines: List[str] = []
-    pending_white: Optional[str] = None
-    move_no = 1
-    for rec in records:
-        if getattr(rec, "is_edit", False):
-            if pending_white is not None:
-                lines.append(f"{move_no}. {pending_white}")
-                move_no += 1
-                pending_white = None
-            text = rec.text + (rec.annotation if include_annotations else "")
-            lines.append(f"— {text}")
-            continue
+    numbers = record_move_numbers(records)
+    for index, rec in enumerate(records):
         text = rec.text + (rec.annotation if include_annotations else "")
-        if rec.color == chess.WHITE:
-            if pending_white is None:
-                pending_white = text
-            else:
-                lines.append(f"{move_no}. {pending_white}")
-                move_no += 1
-                pending_white = text
+        if rec.is_edit:
+            lines.append(f"— {text}")
+        elif rec.color == chess.WHITE:
+            lines.append(f"{numbers[index]}. {text}")
+        elif index and numbers.get(index - 1) == numbers[index]:
+            lines[-1] += f" {text}"
         else:
-            if pending_white is not None:
-                lines.append(f"{move_no}. {pending_white} {text}")
-                pending_white = None
-                move_no += 1
-            else:
-                lines.append(f"{move_no}... {text}")
-                move_no += 1
-    if pending_white is not None:
-        lines.append(f"{move_no}. {pending_white}")
+            lines.append(f"{numbers[index]}... {text}")
     return lines
 
 
@@ -79,13 +61,23 @@ def format_move_text(
 
 def record_move_numbers(records: List[MoveRecord]) -> Dict[int, int]:
     """Map record index -> chess move number, ignoring sandbox edit events."""
-    counts: Dict[chess.Color, int] = {chess.WHITE: 0, chess.BLACK: 0}
     numbers: Dict[int, int] = {}
+    number = 1
+    if records and records[0].fen_before:
+        try:
+            number = chess.Board(records[0].fen_before).fullmove_number
+        except ValueError:
+            pass
+    previous_white = False
     for index, rec in enumerate(records):
-        if getattr(rec, "is_edit", False) or rec.color not in counts:
+        if rec.is_edit:
             continue
-        counts[rec.color] += 1
-        numbers[index] = counts[rec.color]
+        if previous_white and rec.color == chess.WHITE:
+            number += 1
+        numbers[index] = number
+        previous_white = rec.color == chess.WHITE
+        if not previous_white:
+            number += 1
     return numbers
 
 

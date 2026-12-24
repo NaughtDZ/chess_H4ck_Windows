@@ -7,7 +7,7 @@ from typing import Callable, Optional
 import chess
 
 import config
-from core.game_record import MoveRecord
+from core.game_record import MoveRecord, record_move_numbers, format_record_window
 from core.review import ReviewGame
 
 
@@ -459,13 +459,9 @@ class ReviewPanel(tk.Toplevel):
             self.move_list.insert(tk.END, "0. FEN 起始局面")
         else:
             self.move_list.insert(tk.END, "0. 起始局面")
-        color_counts = {chess.WHITE: 0, chess.BLACK: 0}
+        numbers = record_move_numbers(game.records_at(game.total_plies))
         for index, move in enumerate(game.moves, 1):
-            if getattr(move, "is_edit", False):
-                self.move_list.insert(tk.END, self._move_notation(index, move))
-                continue
-            color_counts[move.color] += 1
-            fullmove = color_counts[move.color]
+            fullmove = numbers.get(index - 1)
             self._mainline_move_numbers[index] = fullmove
             self.move_list.insert(
                 tk.END, self._move_notation(index, move, fullmove=fullmove)
@@ -572,12 +568,9 @@ class ReviewPanel(tk.Toplevel):
     def _populate_variation(self) -> None:
         self.variation_list.delete(0, tk.END)
         anchor = self._variation_anchor
-        for offset, record in enumerate(self._variation_records, 1):
-            fullmove = (anchor + offset + 1) // 2
-            if record.color == chess.WHITE:
-                text = f"{fullmove}. {record.text}"
-            else:
-                text = f"{fullmove}... {record.text}"
+        prefix = self._game.records_at(anchor) if self._game else []
+        line = prefix + list(self._variation_records)
+        for text in format_record_window(line, range(len(prefix), len(line))):
             self.variation_list.insert(tk.END, text)
 
     def set_variation(
