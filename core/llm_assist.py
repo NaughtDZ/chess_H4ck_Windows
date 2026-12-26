@@ -193,15 +193,32 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
         lines.append(f"【终局结果】{context.get('result_text', '未知')}")
     best_san = _best_move_san(fen, best_uci) if best_uci else None
     eval_str = context.get("engine_eval") or "尚未给出"
-    lines.extend(["", "【Stockfish 当前执棋方分析】"])
+    is_tablebase = str(eval_str).startswith("TB ")
+    lines.extend(
+        [
+            "",
+            "【Syzygy 残局库结果】"
+            if is_tablebase
+            else "【Stockfish 当前执棋方分析】",
+        ]
+    )
+    if is_tablebase:
+        lines.append(f"残局库结论（白方视角）：{str(eval_str)[3:]}")
+        lines.append(
+            "说明：Syzygy 给出胜负/和棋与 DTZ 进度，不代表精确将杀步数。"
+        )
     if best_uci:
         if best_san:
             lines.append(f"推荐走法：{best_san}（UCI: {best_uci}）")
         else:
             lines.append(f"推荐走法（UCI）：{best_uci}")
-        lines.append(f"局面评估（白方视角）：{eval_str}")
+        if not is_tablebase:
+            lines.append(f"局面评估（白方视角）：{eval_str}")
     else:
-        lines.append("当前没有可用的推荐走法或评估（可能仍在分析，或已是终局/自定义局面）。")
+        if is_tablebase:
+            lines.append("当前暂无引擎推荐走法（不影响残局库结论）。")
+        else:
+            lines.append("当前没有可用的推荐走法或评估（可能仍在分析，或已是终局/自定义局面）。")
 
     if window_mode == "review":
         move_instruction = (
@@ -510,7 +527,7 @@ def chat_completion(
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json" if stream else "application/json",
-        "User-Agent": "ChessAssistant/2.17",
+        "User-Agent": "ChessAssistant/2.18",
     }
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"

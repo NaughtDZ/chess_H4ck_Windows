@@ -44,6 +44,12 @@ from core.review import (
     save_last_game,
 )
 from core.review_analysis import analyze_game_for_annotations
+from core.tablebase import (
+    SyzygyTablebase,
+    TablebaseResult,
+    load_tablebase_path,
+    save_tablebase_path,
+)
 from ui.status_bar import StatusBar
 from ui.board_canvas import BoardCanvas
 
@@ -98,6 +104,9 @@ class ChessOverlayApp(tk.Tk):
         # Core logic instances
         self.board_state = BoardState(bottom_color=chess.WHITE)
         self.mouse_controller = MouseController(self._get_geometry_info)
+        self.tablebase = SyzygyTablebase()
+        self._tablebase_result: Optional[TablebaseResult] = None
+        self._tablebase_fen: Optional[str] = None
 
         # Thread-safe bridge: the engine worker only pushes events here, the
         # Tk main thread drains them in _poll_engine_events().
@@ -155,6 +164,8 @@ class ChessOverlayApp(tk.Tk):
             on_sandbox_turn_change=self._on_sandbox_turn_change,
             on_ai_strength_change=self._on_ai_strength_change,
             on_deep_analysis=self._on_deep_analysis_click,
+            on_tablebase=self._on_tablebase_click,
+            on_tablebase_clear=self._on_tablebase_clear,
             on_player_color_change=self._on_player_color_change,
             on_ai_panel_toggle=self._toggle_llm_panel,
             on_export_record=self._export_move_record,
@@ -181,6 +192,7 @@ class ChessOverlayApp(tk.Tk):
         # Keyboard Bindings
         self._bind_shortcuts()
         self._bind_input_focus_handling()
+        self._initialize_tablebase()
 
         # Start Stockfish Engine
         engine_ok = self.engine_worker.start()
@@ -407,6 +419,12 @@ class ChessOverlayApp(tk.Tk):
         print("[App] Exiting application...")
         self._cancel_review_analysis(silent=True)
         self._cancel_deep_analysis(silent=True)
+        tablebase = getattr(self, "tablebase", None)
+        if tablebase is not None:
+            try:
+                tablebase.close()
+            except Exception:
+                pass
         panel = getattr(self, "llm_panel", None)
         if panel is not None:
             try:
@@ -870,6 +888,72 @@ class ChessOverlayApp(tk.Tk):
         )
         if final:
             self._notify_llm_analysis_updated()
+
+    # ------------------------------------------------------------------
+    # Syzygy endgame tablebases
+    # ------------------------------------------------------------------
+
+    def _initialize_tablebase(self) -> None:
+        path = load_tablebase_path()
+        if not path:
+            self.engine_worker.set_tablebase_path(None)
+            self.status_bar.set_tablebase_status(False)
+            return
+        info = self.tablebase.load(path)
+        if info is None:
+            self.engine_worker.set_tablebase_path(None)
+            self.status_bar.set_tablebase_status(False)
+            print(
+                f"[Tablebase] Saved Syzygy path unavailable: "
+                f"{self.tablebase.last_reason}"
+            )
+            return
+        self.engine_worker.set_tablebase_path(self.tablebase.path)
+        self.status_bar.set_tablebase_status(True)
+        print(
+            f"[Tablebase] Syzygy loaded: max {info.max_pieces} pieces, "
+            f"WDL {info.wdl_files}, DTZ {info.dtz_files}"
+        )
+
+    def _on_tablebase_click(self) -> None:
+        initial = self.tablebase.path or os.path.expanduser("~")
+        folder = filedialog.askdirectory(
+            parent=self,
+            title="选择 Syzygy 残局库文件夹",
+            initialdir=initial,
+            mustexist=True,
+        )
+        if not folder:
+            return
+        info = self.tablebase.load(folder)
+        if info is None:
+            messagebox.showerror(
+                "残局库无效",
+                "未找到可用的 Syzygy 残局库文件。\n"
+                "请选择包含 .rtbw 文件（通常也包含 .rtbz）的文件夹。\n\n"
+                f"原因：{self.tablebase.last_reason}",
+                parent=self,
+            )
+            return
+        save_tablebase_path(self.tablebase.path or folder)
+        self.engine_worker.set_tablebase_path(self.tablebase.path)
+        self.status_bar.set_tablebase_status(True)
+        self.status_bar.show_key_action(
+            "残局库",
+            f"已加载 Syzygy：最多 {info.max_pieces} 子，"
+            f"WDL {info.wdl_files} / DTZ {info.dtz_files} 个文件",
+        )
+        self._trigger_analysis()
+
+    def _on_tablebase_clear(self) -> None:
+        self.tablebase.clear()
+        save_tablebase_path("")
+        self.engine_worker.set_tablebase_path(None)
+        self.status_bar.set_tablebase_status(False)
+        self._tablebase_result = None
+        self._tablebase_fen = None
+        self.status_bar.show_key_action("残局库", "已清除 Syzygy 残局库设置")
+        self._trigger_analysis()
 
     # ------------------------------------------------------------------
     # Review mode
@@ -1646,10 +1730,33 @@ class ChessOverlayApp(tk.Tk):
     def _trigger_analysis(self) -> None:
         """Send current FEN to Stockfish background worker."""
         self._cancel_deep_analysis(silent=True)
+        fen = self.board_state.get_fen()
+        self._tablebase_result = None
+        self._tablebase_fen = None
+        try:
+            tb_result = (
+                self.tablebase.probe(fen)
+                if self.tablebase.is_loaded
+                else None
+            )
+        except Exception as exc:
+            print(f"[Tablebase] probe error: {exc}")
+            tb_result = None
+        if tb_result is not None:
+            self._tablebase_result = tb_result
+            self._tablebase_fen = fen
+            self._analysis_cache = (fen, None, tb_result.text, None, None)
+            self._render_analysis_ui()
+            self.status_bar.show_key_action("残局库", tb_result.detail)
+        else:
+            cache = self._analysis_cache
+            if cache is not None and str(cache[2]).startswith("TB "):
+                self._analysis_cache = (fen, None, "分析中", None, None)
+                self._render_analysis_ui()
+                self.canvas.clear_ai_recommendation()
         # Keep the sandbox White/Black-to-move radio in sync with the actual
         # turn after T, R, undo, sandbox moves, etc.
         self.status_bar.set_sandbox_turn(self.board_state.turn == chess.WHITE)
-        fen = self.board_state.get_fen()
         is_bottom = self.board_state.is_bottom_turn()
         self.engine_worker.request_analysis(fen, is_bottom)
 
@@ -1964,7 +2071,17 @@ class ChessOverlayApp(tk.Tk):
                         == self.board_state.get_fen()
                     ):
                         continue
-                    self._update_ui_with_analysis(best_move, eval_str, from_sq, to_sq)
+                    display_eval = eval_str
+                    tb_result = getattr(self, "_tablebase_result", None)
+                    if (
+                        getattr(self, "_tablebase_fen", None)
+                        == self.board_state.get_fen()
+                        and tb_result is not None
+                    ):
+                        display_eval = tb_result.text
+                    self._update_ui_with_analysis(
+                        best_move, display_eval, from_sq, to_sq
+                    )
                 elif kind == "move_scores":
                     _, request_id, fen, from_square, scores, error = event
                     self._apply_move_scores(

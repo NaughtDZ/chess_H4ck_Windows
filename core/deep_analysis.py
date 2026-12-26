@@ -11,6 +11,7 @@ import chess
 import chess.engine
 
 import config
+from core.tablebase import engine_tablebase_options, load_tablebase_path
 
 
 DeepCallback = Callable[[int, Dict[str, Any]], None]
@@ -35,6 +36,10 @@ def _open_engine() -> chess.engine.SimpleEngine:
                 "UCI_LimitStrength": False,
             }
         )
+    except Exception:
+        pass
+    try:
+        engine.configure(engine_tablebase_options(load_tablebase_path()))
     except Exception:
         pass
     return engine

@@ -12,6 +12,7 @@ import chess.engine
 import config
 from core.analysis import analyze_move_tactics
 from core.review import ReviewGame
+from core.tablebase import engine_tablebase_options, load_tablebase_path
 
 
 ProgressCallback = Callable[[int, int, str, Optional[float]], None]
@@ -93,6 +94,10 @@ def _open_engine() -> chess.engine.SimpleEngine:
                 "Hash": config.REVIEW_ANALYSIS_HASH_MB,
             }
         )
+    except Exception:
+        pass
+    try:
+        engine.configure(engine_tablebase_options(load_tablebase_path()))
     except Exception:
         pass
     return engine

@@ -193,3 +193,9 @@ release/
 # Background archive of the latest normal game used by review mode
 .last_game.json
 .last_game.json.tmp
+
+# Local Syzygy tablebase folder setting and large tablebase files
+.tablebase.ini
+.tablebase.ini.tmp
+*.rtbw
+*.rtbz

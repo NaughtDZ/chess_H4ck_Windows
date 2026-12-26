@@ -23,6 +23,8 @@ class StatusBar(tk.Frame):
         on_sandbox_turn_change: Optional[Callable[[bool], None]] = None,
         on_ai_strength_change: Optional[Callable[[bool, int], None]] = None,
         on_deep_analysis: Optional[Callable[[], None]] = None,
+        on_tablebase: Optional[Callable[[], None]] = None,
+        on_tablebase_clear: Optional[Callable[[], None]] = None,
         on_player_color_change: Optional[Callable[[bool], None]] = None,
         on_ai_panel_toggle: Optional[Callable[[], None]] = None,
         on_export_record: Optional[Callable[[], None]] = None,
@@ -40,6 +42,9 @@ class StatusBar(tk.Frame):
         self.on_sandbox_turn_change = on_sandbox_turn_change
         self.on_ai_strength_change = on_ai_strength_change
         self.on_deep_analysis = on_deep_analysis
+        self.on_tablebase = on_tablebase
+        self.on_tablebase_clear = on_tablebase_clear
+        self._tablebase_loaded = False
         self.on_player_color_change = on_player_color_change
         self.on_ai_panel_toggle = on_ai_panel_toggle
         self.on_export_record = on_export_record
@@ -351,6 +356,24 @@ class StatusBar(tk.Frame):
             takefocus=0,
         )
         self.btn_deep_analysis.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_tablebase = tk.Button(
+            strength_row,
+            text="残局库",
+            command=self._on_tablebase_click,
+            font=("Segoe UI", 8),
+            fg=config.COLOR_STATUS_TEXT,
+            bg="#3f3f46",
+            activebackground="#52525b",
+            activeforeground=config.COLOR_STATUS_TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=4,
+            pady=0,
+            cursor="hand2",
+            takefocus=0,
+        )
+        self.btn_tablebase.pack(side=tk.LEFT, padx=(0, 6))
         self.lbl_ai_strength_status = tk.Label(
             strength_row,
             textvariable=self.var_ai_strength_status,
@@ -534,6 +557,37 @@ class StatusBar(tk.Frame):
             activebackground="#991b1b" if running else "#52525b",
         )
 
+    def _on_tablebase_click(self) -> None:
+        if self._tablebase_loaded and self.on_tablebase_clear and self.on_tablebase:
+            menu = tk.Menu(self, tearoff=0)
+            menu.add_command(
+                label="更换 Syzygy 残局库文件夹…", command=self.on_tablebase
+            )
+            menu.add_command(
+                label="清除残局库设置", command=self.on_tablebase_clear
+            )
+            try:
+                menu.tk_popup(
+                    self.btn_tablebase.winfo_rootx(),
+                    self.btn_tablebase.winfo_rooty()
+                    + self.btn_tablebase.winfo_height(),
+                )
+            finally:
+                try:
+                    menu.grab_release()
+                except tk.TclError:
+                    pass
+        elif self.on_tablebase:
+            self.on_tablebase()
+
+    def set_tablebase_status(self, loaded: bool) -> None:
+        self._tablebase_loaded = bool(loaded)
+        self.btn_tablebase.config(
+            text="残局库✓" if loaded else "残局库",
+            bg="#0f766e" if loaded else "#3f3f46",
+            activebackground="#115e59" if loaded else "#52525b",
+        )
+
     def _on_export_record_click(self) -> None:
         if self.on_export_record:
             self.on_export_record()
@@ -685,7 +739,7 @@ class StatusBar(tk.Frame):
             min(self._ai_engine_elo_max, self._applied_ai_elo),
         )
         if effective != self._applied_ai_elo:
-            self.var_ai_strength_status.set(f"限力 {effective}（引擎上限）")
+            self.var_ai_strength_status.set(f"限力 {effective}·上限")
         else:
             self.var_ai_strength_status.set(f"限力 {effective}")
 
@@ -791,6 +845,8 @@ class StatusBar(tk.Frame):
     @staticmethod
     def _format_eval(eval_str: str) -> str:
         """Keep the top row compact while preserving depth/mate meaning."""
+        if eval_str.startswith("TB "):
+            return eval_str
         if eval_str.startswith("杀棋 #"):
             rest = eval_str[4:]
             if rest.startswith("-"):

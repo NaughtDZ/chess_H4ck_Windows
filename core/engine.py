@@ -20,6 +20,7 @@ import chess.engine
 
 import config
 from core.analysis import group_move_scores, MoveScore
+from core.tablebase import engine_tablebase_options
 
 
 def strength_options(
@@ -119,6 +120,8 @@ class EngineWorker:
         self.elo_min: int = int(config.ENGINE_ELO_MIN)
         self.elo_max: int = int(config.ENGINE_ELO_MAX)
         self.applied_strength_options: Optional[Dict[str, Any]] = None
+        self.tablebase_path: Optional[str] = None
+        self.applied_tablebase_path: Optional[str] = None
 
     @property
     def is_running(self) -> bool:
@@ -202,6 +205,8 @@ class EngineWorker:
                 pass
             self._read_engine_strength_bounds(engine)
             self._apply_strength_options(engine)
+            self.applied_tablebase_path = None
+            self._apply_tablebase_options(engine)
             self._engine = engine
             return True
         except Exception as e:
@@ -251,6 +256,24 @@ class EngineWorker:
             self.ai_elo = int(config.DEFAULT_AI_ELO)
         self._discard_pending_tasks({"set_strength"})
         self._queue.put(("set_strength", self.ai_unlimited, self.ai_elo))
+
+    def set_tablebase_path(self, path: Optional[str]) -> None:
+        """Change Syzygy path; options are applied on the worker thread."""
+        self.tablebase_path = path or None
+        self.applied_tablebase_path = None
+
+    def _apply_tablebase_options(self, engine=None) -> None:
+        engine = engine or self._engine
+        if engine is None:
+            return
+        if self.applied_tablebase_path == self.tablebase_path:
+            return
+        options = engine_tablebase_options(self.tablebase_path)
+        try:
+            engine.configure(options)
+            self.applied_tablebase_path = self.tablebase_path
+        except Exception as exc:
+            print(f"[Engine] Failed to apply Syzygy options: {exc}")
 
     # ------------------------------------------------------------------
     # Request queue
@@ -363,6 +386,7 @@ class EngineWorker:
                 return
 
             with self._lock:
+                self._apply_tablebase_options()
                 info = self._engine.analyse(
                     board,
                     analysis_limit(self.ai_unlimited),
@@ -454,6 +478,7 @@ class EngineWorker:
             else:
                 root_moves = [chess.Move.from_uci(uci) for uci in moves]
                 with self._lock:
+                    self._apply_tablebase_options()
                     infos = self._engine.analyse(
                         board,
                         move_eval_limit(self.ai_unlimited),
