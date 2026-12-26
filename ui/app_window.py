@@ -20,6 +20,7 @@ import chess
 import config
 from core import analysis
 from core.board_state import BoardState
+from core.deep_analysis import DeepAnalysisWorker
 from core.engine import EngineWorker
 from core.game_record import (
     build_record_text,
@@ -105,6 +106,16 @@ class ChessOverlayApp(tk.Tk):
             callback=self._on_engine_result,
             move_score_callback=self._on_move_score_result,
         )
+        self.deep_analysis_worker = DeepAnalysisWorker(
+            on_progress=self._on_deep_progress,
+            on_done=self._on_deep_done,
+            on_error=self._on_deep_error,
+            on_cancelled=self._on_deep_cancelled,
+        )
+        self._deep_analysis_job: Optional[int] = None
+        self._deep_analysis_fen: Optional[str] = None
+        self._deep_analysis_result_fen: Optional[str] = None
+        self._deep_analysis_running = False
 
         # Analysis-layer request bookkeeping
         self._score_request_id = 0
@@ -143,6 +154,7 @@ class ChessOverlayApp(tk.Tk):
             on_sandbox_change=self._on_sandbox_switch_change,
             on_sandbox_turn_change=self._on_sandbox_turn_change,
             on_ai_strength_change=self._on_ai_strength_change,
+            on_deep_analysis=self._on_deep_analysis_click,
             on_player_color_change=self._on_player_color_change,
             on_ai_panel_toggle=self._toggle_llm_panel,
             on_export_record=self._export_move_record,
@@ -394,6 +406,7 @@ class ChessOverlayApp(tk.Tk):
             return
         print("[App] Exiting application...")
         self._cancel_review_analysis(silent=True)
+        self._cancel_deep_analysis(silent=True)
         panel = getattr(self, "llm_panel", None)
         if panel is not None:
             try:
@@ -751,6 +764,112 @@ class ChessOverlayApp(tk.Tk):
             panel.notify_analysis_updated()
         except Exception as exc:
             print(f"[App] LLM notify error: {exc}")
+
+    # ------------------------------------------------------------------
+    # Manual deep analysis (separate full-strength engine)
+    # ------------------------------------------------------------------
+
+    def _on_deep_analysis_click(self) -> None:
+        if getattr(self, "_deep_analysis_running", False):
+            self._cancel_deep_analysis(silent=False)
+            self.status_bar.show_key_action("深度", "已停止深度分析")
+            return
+        fen = self.board_state.get_fen()
+        try:
+            board = chess.Board(fen)
+            if not board.is_valid():
+                self.status_bar.show_key_action(
+                    "深度", "当前局面不合法，无法深度分析"
+                )
+                return
+            if board.is_game_over():
+                self.status_bar.show_key_action(
+                    "深度", "当前对局已经结束"
+                )
+                return
+        except Exception:
+            self.status_bar.show_key_action("深度", "当前局面无法解析")
+            return
+        self._cancel_deep_analysis(silent=True)
+        seconds = config.DEEP_ANALYSIS_TIME_LIMIT_MS / 1000.0
+        try:
+            job_id = self.deep_analysis_worker.start(
+                fen, time_limit_s=seconds
+            )
+        except Exception as exc:
+            self.status_bar.show_key_action(
+                "深度", f"无法启动深度分析：{exc}"
+            )
+            return
+        self._deep_analysis_job = job_id
+        self._deep_analysis_fen = fen
+        self._deep_analysis_result_fen = None
+        self._deep_analysis_running = True
+        self.status_bar.set_deep_analysis_running(True)
+        self.status_bar.show_key_action(
+            "深度", f"开始深度分析（最多 {seconds:.0f} 秒，可随时停止）"
+        )
+
+    def _cancel_deep_analysis(self, *, silent: bool = True) -> None:
+        worker = getattr(self, "deep_analysis_worker", None)
+        if worker is not None:
+            try:
+                worker.stop()
+            except Exception:
+                pass
+        self._deep_analysis_job = None
+        self._deep_analysis_fen = None
+        self._deep_analysis_result_fen = None
+        self._deep_analysis_running = False
+        status_bar = getattr(self, "status_bar", None)
+        if status_bar is not None and hasattr(
+            status_bar, "set_deep_analysis_running"
+        ):
+            try:
+                status_bar.set_deep_analysis_running(False)
+            except Exception:
+                pass
+
+    def _on_deep_progress(self, job_id: int, result: dict) -> None:
+        self._engine_events.put(("deep_progress", job_id, result))
+
+    def _on_deep_done(self, job_id: int, result: dict) -> None:
+        self._engine_events.put(("deep_done", job_id, result))
+
+    def _on_deep_error(self, job_id: int, message: str) -> None:
+        self._engine_events.put(("deep_error", job_id, message))
+
+    def _on_deep_cancelled(self, job_id: int) -> None:
+        self._engine_events.put(("deep_cancelled", job_id))
+
+    def _apply_deep_result(self, result: dict, *, final: bool) -> None:
+        fen = result.get("fen")
+        if not fen or fen != self.board_state.get_fen():
+            return
+        depth = result.get("depth")
+        eval_str = result.get("eval_str") or "分析中"
+        if depth is not None:
+            eval_str = f"{eval_str} · d{depth}"
+        best_move = result.get("best_move")
+        from_sq = result.get("from_sq")
+        to_sq = result.get("to_sq")
+        self._analysis_cache = (
+            fen,
+            best_move,
+            eval_str,
+            from_sq,
+            to_sq,
+        )
+        self._render_analysis_ui()
+        elapsed = result.get("elapsed")
+        elapsed_label = f"{elapsed:.1f}s" if elapsed is not None else "—"
+        verb = "完成" if final else "中"
+        self.status_bar.show_key_action(
+            "深度",
+            f"深度分析{verb}：{eval_str} · 用时{elapsed_label}",
+        )
+        if final:
+            self._notify_llm_analysis_updated()
 
     # ------------------------------------------------------------------
     # Review mode
@@ -1526,6 +1645,7 @@ class ChessOverlayApp(tk.Tk):
 
     def _trigger_analysis(self) -> None:
         """Send current FEN to Stockfish background worker."""
+        self._cancel_deep_analysis(silent=True)
         # Keep the sandbox White/Black-to-move radio in sync with the actual
         # turn after T, R, undo, sandbox moves, etc.
         self.status_bar.set_sandbox_turn(self.board_state.turn == chess.WHITE)
@@ -1836,6 +1956,14 @@ class ChessOverlayApp(tk.Tk):
                     # Ignore results for a position we have already left.
                     if fen is not None and fen != self.board_state.get_fen():
                         continue
+                    # A manual deep search owns the displayed evaluation for
+                    # this position; do not let a shallow result replace it.
+                    if (
+                        getattr(self, "_deep_analysis_running", False)
+                        or getattr(self, "_deep_analysis_result_fen", None)
+                        == self.board_state.get_fen()
+                    ):
+                        continue
                     self._update_ui_with_analysis(best_move, eval_str, from_sq, to_sq)
                 elif kind == "move_scores":
                     _, request_id, fen, from_square, scores, error = event
@@ -1852,6 +1980,55 @@ class ChessOverlayApp(tk.Tk):
                         self._apply_ai_move_to_state(
                             from_coords, to_coords, from_sq, to_sq
                         )
+                elif kind == "deep_progress":
+                    _, job_id, result = event
+                    if (
+                        job_id != getattr(self, "_deep_analysis_job", None)
+                        or not getattr(self, "_deep_analysis_running", False)
+                        or result.get("fen") != self.board_state.get_fen()
+                    ):
+                        continue
+                    self._apply_deep_result(result, final=False)
+                elif kind == "deep_done":
+                    _, job_id, result = event
+                    if job_id != getattr(self, "_deep_analysis_job", None):
+                        continue
+                    self._deep_analysis_running = False
+                    self._deep_analysis_job = None
+                    status_bar = getattr(self, "status_bar", None)
+                    if status_bar is not None and hasattr(
+                        status_bar, "set_deep_analysis_running"
+                    ):
+                        status_bar.set_deep_analysis_running(False)
+                    if result.get("fen") != self.board_state.get_fen():
+                        continue
+                    self._deep_analysis_result_fen = result.get("fen")
+                    self._apply_deep_result(result, final=True)
+                elif kind == "deep_error":
+                    _, job_id, message = event
+                    if job_id != getattr(self, "_deep_analysis_job", None):
+                        continue
+                    self._deep_analysis_running = False
+                    self._deep_analysis_job = None
+                    self._deep_analysis_result_fen = None
+                    status_bar = getattr(self, "status_bar", None)
+                    if status_bar is not None:
+                        if hasattr(status_bar, "set_deep_analysis_running"):
+                            status_bar.set_deep_analysis_running(False)
+                        status_bar.show_key_action(
+                            "深度", f"深度分析失败：{message}"
+                        )
+                elif kind == "deep_cancelled":
+                    _, job_id = event
+                    if job_id != getattr(self, "_deep_analysis_job", None):
+                        continue
+                    self._deep_analysis_running = False
+                    self._deep_analysis_job = None
+                    status_bar = getattr(self, "status_bar", None)
+                    if status_bar is not None and hasattr(
+                        status_bar, "set_deep_analysis_running"
+                    ):
+                        status_bar.set_deep_analysis_running(False)
                 elif kind == "review_analysis_progress":
                     _, job_id, index, total, result = event
                     if (

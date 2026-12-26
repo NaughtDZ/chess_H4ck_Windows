@@ -22,6 +22,7 @@ class StatusBar(tk.Frame):
         on_sandbox_change: Optional[Callable[[], None]] = None,
         on_sandbox_turn_change: Optional[Callable[[bool], None]] = None,
         on_ai_strength_change: Optional[Callable[[bool, int], None]] = None,
+        on_deep_analysis: Optional[Callable[[], None]] = None,
         on_player_color_change: Optional[Callable[[bool], None]] = None,
         on_ai_panel_toggle: Optional[Callable[[], None]] = None,
         on_export_record: Optional[Callable[[], None]] = None,
@@ -38,6 +39,7 @@ class StatusBar(tk.Frame):
         self.on_sandbox_change = on_sandbox_change
         self.on_sandbox_turn_change = on_sandbox_turn_change
         self.on_ai_strength_change = on_ai_strength_change
+        self.on_deep_analysis = on_deep_analysis
         self.on_player_color_change = on_player_color_change
         self.on_ai_panel_toggle = on_ai_panel_toggle
         self.on_export_record = on_export_record
@@ -63,7 +65,7 @@ class StatusBar(tk.Frame):
         self.var_alpha = tk.StringVar(value=f"{int(round(initial_alpha * 100))}%")
         self.var_overlay = tk.StringVar(value="风险: 数字=敌方攻击子数 · 越红越危险")
         self.var_review_info = tk.StringVar(
-            value="复盘: 点击「复盘」查看最近对局，或导入 PGN / FEN"
+            value="复盘: 点击「复盘」或导入 PGN / FEN"
         )
         # Sandbox-only switches: each side can show/hide its next-move hint
         # and its attack-risk / move-gain layers.
@@ -331,6 +333,24 @@ class StatusBar(tk.Frame):
             takefocus=0,
         )
         self.btn_ai_apply.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_deep_analysis = tk.Button(
+            strength_row,
+            text="深度分析",
+            command=self._on_deep_analysis_click,
+            font=("Segoe UI", 8),
+            fg=config.COLOR_STATUS_TEXT,
+            bg="#3f3f46",
+            activebackground="#52525b",
+            activeforeground=config.COLOR_STATUS_TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=4,
+            pady=0,
+            cursor="hand2",
+            takefocus=0,
+        )
+        self.btn_deep_analysis.pack(side=tk.LEFT, padx=(0, 6))
         self.lbl_ai_strength_status = tk.Label(
             strength_row,
             textvariable=self.var_ai_strength_status,
@@ -501,6 +521,18 @@ class StatusBar(tk.Frame):
     def _on_ai_panel_click(self) -> None:
         if self.on_ai_panel_toggle:
             self.on_ai_panel_toggle()
+
+    def _on_deep_analysis_click(self) -> None:
+        if self.on_deep_analysis:
+            self.on_deep_analysis()
+
+    def set_deep_analysis_running(self, running: bool) -> None:
+        """Toggle the manual deep-analysis button between start and stop."""
+        self.btn_deep_analysis.config(
+            text="停止深度" if running else "深度分析",
+            bg="#7c2d12" if running else "#3f3f46",
+            activebackground="#991b1b" if running else "#52525b",
+        )
 
     def _on_export_record_click(self) -> None:
         if self.on_export_record:
@@ -725,7 +757,7 @@ class StatusBar(tk.Frame):
         hint_enabled: bool = True,
     ) -> None:
         """Update AI recommendation and evaluation text."""
-        self.var_eval.set(f"白评: {eval_str}")
+        self.var_eval.set(self._format_eval(eval_str))
         if sandbox:
             if not hint_enabled:
                 self.var_ai_move.set("AI: 提示关闭")
@@ -755,6 +787,18 @@ class StatusBar(tk.Frame):
         else:
             self.var_ai_move.set("AI: 计算中")
             self.lbl_ai_move.config(fg=config.COLOR_STATUS_MUTED)
+
+    @staticmethod
+    def _format_eval(eval_str: str) -> str:
+        """Keep the top row compact while preserving depth/mate meaning."""
+        if eval_str.startswith("杀棋 #"):
+            rest = eval_str[4:]
+            if rest.startswith("-"):
+                return f"黑杀 #{rest[1:]}"
+            return f"白杀 #{rest}"
+        if eval_str[:1] in {"+", "-"} and eval_str[1:2].isdigit():
+            return f"白 {eval_str}"
+        return f"白评: {eval_str}"
 
     def show_key_action(self, key_name: str, action_desc: str) -> None:
         """Flash latest pressed hotkey and action description."""

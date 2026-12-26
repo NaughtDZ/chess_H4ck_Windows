@@ -124,6 +124,12 @@ REVIEW_ANALYSIS_DEPTH = 14
 REVIEW_ANALYSIS_TIME_LIMIT_MS = 300
 REVIEW_ANALYSIS_THREADS = 2
 REVIEW_ANALYSIS_HASH_MB = 64
+# Manual deep analysis ("深度分析") uses a separate full-strength engine and
+# updates progress by depth.  It stops early once a forced mate is proven.
+DEEP_ANALYSIS_TIME_LIMIT_MS = 20000
+DEEP_ANALYSIS_DEPTH = 60
+DEEP_ANALYSIS_THREADS = 2
+DEEP_ANALYSIS_HASH_MB = 64
 
 # AI playing strength
 DEFAULT_AI_ELO = 3500

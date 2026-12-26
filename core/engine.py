@@ -375,6 +375,9 @@ class EngineWorker:
                     eval_str = f"杀棋 #{white_score.mate()}"
                 elif white_score.score() is not None:
                     eval_str = f"{white_score.score() / 100.0:+.2f}"
+            depth = info.get("depth")
+            if depth is not None:
+                eval_str = f"{eval_str} · d{depth}"
 
             # Always extract the PV's first move.  The UI decides whether to
             # show it (normal mode: only for the bottom side; sandbox mode: per
