@@ -19,6 +19,7 @@ import chess
 import config
 from core.board_state import BoardState
 from core import analysis
+from core import tactical_preview
 
 
 class BoardCanvas(tk.Canvas):
@@ -62,6 +63,7 @@ class BoardCanvas(tk.Canvas):
         self.move_scores_key: Optional[Tuple[str, str]] = None
         self.gain_layer_enabled: bool = True
         self.hover_square: Optional[Tuple[int, int]] = None
+        self.ctrl_held: bool = False
         # Sandbox-only per-color switches (set by the app from the status bar).
         self.sandbox_layers_enabled: Dict[chess.Color, bool] = {
             chess.WHITE: True,
@@ -78,6 +80,10 @@ class BoardCanvas(tk.Canvas):
         self.bind("<Button-3>", self._on_right_click)  # Right click to remove piece in sandbox
         self.bind("<Motion>", self._on_mouse_move)
         self.bind("<Leave>", self._on_mouse_leave)
+        self.bind("<FocusOut>", self._on_focus_out)
+        for key in ("Control_L", "Control_R"):
+            self.bind_all(f"<KeyPress-{key}>", self._on_ctrl_press)
+            self.bind_all(f"<KeyRelease-{key}>", self._on_ctrl_release)
 
     @property
     def square_size(self) -> float:
@@ -168,16 +174,43 @@ class BoardCanvas(tk.Canvas):
             square = self.get_square_from_pixel(event.x, event.y)
         except Exception:
             square = None
-        if square != self.hover_square:
+        ctrl = bool(getattr(event, "state", 0) & 0x4)
+        if square != self.hover_square or ctrl != self.ctrl_held:
+            changed_square = square != self.hover_square
             self.hover_square = square
-            self._notify_move_hover()
-            self._draw_hover_card()
+            self.ctrl_held = ctrl
+            if changed_square:
+                self._notify_move_hover()
+            self._refresh_tactical_overlay()
 
     def _on_mouse_leave(self, event=None) -> None:
-        if self.hover_square is not None:
+        if self.hover_square is not None or self.ctrl_held:
+            had_hover = self.hover_square is not None
             self.hover_square = None
-            self._notify_move_hover()
-            self._draw_hover_card()
+            self.ctrl_held = False
+            if had_hover:
+                self._notify_move_hover()
+            self._refresh_tactical_overlay()
+
+    def _on_ctrl_press(self, event=None) -> None:
+        if not self.ctrl_held:
+            self.ctrl_held = True
+            if self.hover_square is not None:
+                self._refresh_tactical_overlay()
+
+    def _on_ctrl_release(self, event=None) -> None:
+        # Rely on the release event itself instead of its modifier state:
+        # Windows can still report the Control bit on the release event.
+        if self.ctrl_held:
+            self.ctrl_held = False
+            if self.hover_square is not None:
+                self._refresh_tactical_overlay()
+
+    def _on_focus_out(self, event=None) -> None:
+        if self.ctrl_held:
+            self.ctrl_held = False
+            if self.hover_square is not None:
+                self._refresh_tactical_overlay()
 
     def _reset_drag_state(self) -> None:
         self.dragged_piece = None
@@ -432,6 +465,10 @@ class BoardCanvas(tk.Canvas):
             detail = "评分、战术标签与对手应手稍后显示"
             title_color = "#fde68a"
 
+        preview = self._tactical_preview_for_hover(self.board_state.get_board_copy())
+        if preview is not None:
+            detail = f"{detail} · {preview.summary}"
+
         base_size = 9 if self.square_size >= 48 else 8
         font_title = ("Microsoft YaHei UI", base_size, "bold")
         font_detail = ("Microsoft YaHei UI", max(8, base_size - 1), "normal")
@@ -498,6 +535,432 @@ class BoardCanvas(tk.Canvas):
             width=text_w,
             tags="hover_card",
         )
+
+    # ------------------------------------------------------------------
+    # Hover tactical preview overlay
+    # ------------------------------------------------------------------
+
+    def _tactical_preview_for_hover(
+        self, board: chess.Board
+    ) -> Optional[tactical_preview.MovePreview]:
+        """Preview the selected piece's move to the hovered legal square."""
+        if self.selected_square is None or self.hover_square is None:
+            return None
+        moves = analysis.get_legal_moves_from(board, self.selected_square)
+        target = chess.square(self.hover_square[0], self.hover_square[1])
+        candidates = [move for move in moves if move.to_square == target]
+        if not candidates:
+            return None
+        move = next(
+            (item for item in candidates if item.promotion == chess.QUEEN),
+            candidates[0],
+        )
+        return tactical_preview.preview_move(board, move)
+
+    def _draw_hover_crosshair(self) -> None:
+        """Draw the green plus-shaped preselection marker."""
+        if self.hover_square is None:
+            return
+        sq = self.square_size
+        x1, y1, x2, y2 = self.get_pixel_from_square(*self.hover_square)
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
+        arm = sq * 0.30
+        shadow_w = max(5, int(round(sq * 0.11)))
+        line_w = max(2, int(round(sq * 0.05)))
+        for width, color, tag in (
+            (shadow_w, config.COLOR_TACTICAL_SHADOW, "tactical_crosshair_shadow"),
+            (line_w, config.COLOR_CROSSHAIR, "tactical_crosshair"),
+        ):
+            self.create_line(
+                cx - arm,
+                cy,
+                cx + arm,
+                cy,
+                fill=color,
+                width=width,
+                capstyle=tk.ROUND,
+                tags=("tactical_overlay", tag),
+            )
+            self.create_line(
+                cx,
+                cy - arm,
+                cx,
+                cy + arm,
+                fill=color,
+                width=width,
+                capstyle=tk.ROUND,
+                tags=("tactical_overlay", tag),
+            )
+
+    def _tactical_arrow_points(
+        self,
+        from_square: int,
+        to_square: int,
+        start_inset: float,
+        end_inset: float,
+        offset: float,
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """Return the lane-shortened arrow endpoints for two board squares."""
+        x1, y1, x2, y2 = self.get_pixel_from_square(
+            chess.square_file(from_square), chess.square_rank(from_square)
+        )
+        tx1, ty1, tx2, ty2 = self.get_pixel_from_square(
+            chess.square_file(to_square), chess.square_rank(to_square)
+        )
+        cx1 = (x1 + x2) / 2.0
+        cy1 = (y1 + y2) / 2.0
+        cx2 = (tx1 + tx2) / 2.0
+        cy2 = (ty1 + ty2) / 2.0
+        dx = cx2 - cx1
+        dy = cy2 - cy1
+        dist = math.hypot(dx, dy)
+        if dist <= 1.0:
+            return None
+        ux, uy = dx / dist, dy / dist
+        sq = self.square_size
+        start_inset = min(start_inset, max(0.0, (dist - sq * 0.4) / sq))
+        ax1 = cx1 + ux * start_inset * sq - uy * offset
+        ay1 = cy1 + uy * start_inset * sq + ux * offset
+        ax2 = cx2 - ux * end_inset * sq - uy * offset
+        ay2 = cy2 - uy * end_inset * sq + ux * offset
+        return ax1, ay1, ax2, ay2
+
+    def _draw_tactical_arrows(self, arrows) -> None:
+        """Draw arrow shadows first, then the coloured strokes on top."""
+        if not arrows:
+            return
+        sq = self.square_size
+        line_w = max(2, int(round(sq * 0.048)))
+        shadow_w = line_w + max(2, int(round(sq * 0.05)))
+        arrowshape = (
+            max(8, int(round(sq * 0.16))),
+            max(10, int(round(sq * 0.20))),
+            max(2, int(round(sq * 0.06))),
+        )
+        geometry = []
+        for source, target, color, category, end_inset, start_inset, offset in arrows:
+            points = self._tactical_arrow_points(
+                source, target, start_inset, end_inset, offset
+            )
+            if points is not None:
+                geometry.append((points, color, category))
+        for points, _color, _category in geometry:
+            self.create_line(
+                *points,
+                arrow=tk.LAST,
+                arrowshape=arrowshape,
+                fill=config.COLOR_TACTICAL_SHADOW,
+                width=shadow_w,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                tags=("tactical_overlay", "tactical_arrow_shadow"),
+            )
+        for points, color, category in geometry:
+            self.create_line(
+                *points,
+                arrow=tk.LAST,
+                arrowshape=arrowshape,
+                fill=color,
+                width=line_w,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                tags=("tactical_overlay", "tactical_arrow", f"tactical_{category}"),
+            )
+
+    def _tactical_legend_rows(self, preview, attacker_count: int):
+        """Build (kind, colour, category, text) rows for the on-board legend."""
+        rows = []
+        if preview is not None:
+            rows.append(
+                ("title", "#e2e8f0", "", f"单步预览 · {preview.san}")
+            )
+        if self.ctrl_held:
+            rows.append(
+                (
+                    "row",
+                    config.COLOR_TACTICAL_ATTACKER,
+                    "attacker",
+                    f"Ctrl 可攻击此格 {attacker_count}",
+                )
+            )
+        if preview is not None:
+            pinned = set(preview.pins)
+            attack_targets = [
+                square for square in preview.attacks if square not in pinned
+            ]
+            if attack_targets:
+                rows.append(
+                    (
+                        "row",
+                        config.COLOR_TACTICAL_ATTACK,
+                        "attack",
+                        f"进攻 {len(attack_targets)}",
+                    )
+                )
+            if preview.defends:
+                rows.append(
+                    (
+                        "row",
+                        config.COLOR_TACTICAL_DEFEND,
+                        "defend",
+                        f"掩护 {len(preview.defends)}",
+                    )
+                )
+            if preview.defended_by:
+                rows.append(
+                    (
+                        "row",
+                        config.COLOR_TACTICAL_DEFENDED_BY,
+                        "defended_by",
+                        f"被掩护 {len(preview.defended_by)}",
+                    )
+                )
+            if preview.pins:
+                rows.append(
+                    (
+                        "row",
+                        config.COLOR_TACTICAL_PIN,
+                        "pin",
+                        f"牵制 {len(preview.pins)}",
+                    )
+                )
+            if preview.discovered:
+                rows.append(
+                    (
+                        "row",
+                        config.COLOR_TACTICAL_DISCOVERED,
+                        "discovered",
+                        f"闪击 {len(preview.discovered)}",
+                    )
+                )
+            has_category = any(row[0] == "row" for row in rows)
+            if not has_category:
+                rows.append(("row", "#94a3b8", "", "无明显单步战术"))
+        return rows
+
+    def _draw_tactical_legend(self, preview, attacker_count: int) -> None:
+        rows = self._tactical_legend_rows(preview, attacker_count)
+        if not rows:
+            return
+        board_px = 8 * self.square_size
+        pad_x, pad_y = 6, 4
+        gap = 10
+        sample_w = 13
+        sample_gap = 4
+        try:
+            title_font = tkfont.Font(
+                font=("Microsoft YaHei UI", 8, "bold")
+            )
+            row_font = tkfont.Font(font=("Microsoft YaHei UI", 8, "normal"))
+            row_h = max(15, int(row_font.metrics("linespace")) + 1)
+        except Exception:
+            title_font = None
+            row_font = None
+            row_h = 15
+
+        def measure(text: str, kind: str) -> int:
+            font = title_font if kind == "title" else row_font
+            if font is not None:
+                try:
+                    return int(font.measure(text))
+                except Exception:
+                    pass
+            return len(text) * 12
+
+        # Pack the colour key into a single horizontal strip; wrap only when
+        # the board is too narrow so the legend never hides a large corner.
+        max_content_w = max(80.0, board_px - 8 - 2 * pad_x)
+        packed = []  # list of lines, each a list of (row, width)
+        current = []
+        current_w = 0.0
+        line_widths = []
+        for row in rows:
+            kind, _color, category, text = row
+            width = measure(text, kind) + (
+                sample_w + sample_gap if kind == "row" and category else 0
+            )
+            needed = width if not current else width + gap
+            if current and current_w + needed > max_content_w:
+                packed.append(current)
+                line_widths.append(current_w)
+                current = []
+                current_w = 0.0
+                needed = width
+            current.append((row, width))
+            current_w += needed
+        if current:
+            packed.append(current)
+            line_widths.append(current_w)
+
+        content_w = max(line_widths) if line_widths else 0.0
+        box_w = int(min(content_w + 2 * pad_x, max(80, board_px - 8)))
+        box_h = int(pad_y * 2 + len(packed) * row_h)
+        x, y = 4, 4
+        self.create_rectangle(
+            x,
+            y,
+            x + box_w,
+            y + box_h,
+            fill=config.COLOR_TACTICAL_LEGEND_BG,
+            outline=config.COLOR_TACTICAL_LEGEND_OUTLINE,
+            width=1,
+            tags=("tactical_overlay", "tactical_legend"),
+        )
+        cursor_y = y + pad_y
+        for line in packed:
+            cursor_x = x + pad_x
+            mid_y = cursor_y + row_h / 2.0
+            for (kind, color, category, text), width in line:
+                text_x = cursor_x
+                if kind == "row" and category:
+                    self.create_line(
+                        cursor_x,
+                        mid_y,
+                        cursor_x + sample_w,
+                        mid_y,
+                        arrow=tk.LAST,
+                        arrowshape=(5, 7, 2),
+                        fill=color,
+                        width=2,
+                        tags=("tactical_overlay", "tactical_legend"),
+                    )
+                    text_x = cursor_x + sample_w + sample_gap
+                self.create_text(
+                    text_x,
+                    cursor_y,
+                    text=text,
+                    font=("Microsoft YaHei UI", 8, "bold")
+                    if kind == "title"
+                    else ("Microsoft YaHei UI", 8, "normal"),
+                    fill=color,
+                    anchor="nw",
+                    tags=("tactical_overlay", "tactical_legend"),
+                )
+                cursor_x += width + gap
+            cursor_y += row_h
+
+    def _draw_tactical_overlay(self, board: chess.Board) -> None:
+        """Draw crosshair, Ctrl attackers and the selected move's effects."""
+        self.delete("tactical_overlay")
+        if self.hover_square is None:
+            return
+        if self.dragged_piece is not None and self.drag_moved:
+            return
+
+        self._draw_hover_crosshair()
+        if self.board_state.sandbox_mode and not self.sandbox_layers_enabled.get(
+            board.turn, True
+        ):
+            return
+        preview = self._tactical_preview_for_hover(board)
+        hover_sq = chess.square(self.hover_square[0], self.hover_square[1])
+        sq = self.square_size
+        arrows = []
+        attacker_count = 0
+
+        if preview is not None:
+            pinned = set(preview.pins)
+            for target in preview.attacks:
+                if target in pinned:
+                    # The purple pin arrow already covers this target.
+                    continue
+                arrows.append(
+                    (
+                        hover_sq,
+                        target,
+                        config.COLOR_TACTICAL_ATTACK,
+                        "attack",
+                        0.30,
+                        0.28,
+                        0.0,
+                    )
+                )
+            for target in preview.defends:
+                arrows.append(
+                    (
+                        hover_sq,
+                        target,
+                        config.COLOR_TACTICAL_DEFEND,
+                        "defend",
+                        0.30,
+                        0.28,
+                        0.0,
+                    )
+                )
+            for source in preview.defended_by:
+                arrows.append(
+                    (
+                        source,
+                        hover_sq,
+                        config.COLOR_TACTICAL_DEFENDED_BY,
+                        "defended_by",
+                        0.30,
+                        0.28,
+                        0.0,
+                    )
+                )
+            for target in preview.pins:
+                arrows.append(
+                    (
+                        hover_sq,
+                        target,
+                        config.COLOR_TACTICAL_PIN,
+                        "pin",
+                        0.30,
+                        0.28,
+                        0.0,
+                    )
+                )
+            for source, target in preview.discovered:
+                arrows.append(
+                    (
+                        source,
+                        target,
+                        config.COLOR_TACTICAL_DISCOVERED,
+                        "discovered",
+                        0.30,
+                        0.30,
+                        0.0,
+                    )
+                )
+
+        if self.ctrl_held:
+            try:
+                attackers = tactical_preview.attackers_of_square(board, hover_sq)
+            except Exception:
+                attackers = ()
+            attacker_count = len(attackers)
+            for index, source in enumerate(attackers):
+                lane = ((index // 2) + 1) * 0.07 * sq
+                if index % 2:
+                    lane = -lane
+                arrows.append(
+                    (
+                        source,
+                        hover_sq,
+                        config.COLOR_TACTICAL_ATTACKER,
+                        "attacker",
+                        0.30,
+                        0.28,
+                        lane,
+                    )
+                )
+
+        if arrows:
+            self._draw_tactical_arrows(arrows)
+        self._draw_tactical_legend(preview, attacker_count)
+
+    def _refresh_tactical_overlay(self) -> None:
+        """Incrementally refresh only the hover overlay (no full board redraw)."""
+        self.delete("tactical_overlay")
+        self.delete("hover_card")
+        try:
+            board = self.board_state.get_board_copy()
+        except Exception:
+            return
+        self._draw_tactical_overlay(board)
+        self._draw_hover_card()
 
     # ------------------------------------------------------------------
     # Main redraw
@@ -737,7 +1200,7 @@ class BoardCanvas(tk.Canvas):
                             anchor="nw",
                         )
 
-        self._draw_hover_card()
+        self._refresh_tactical_overlay()
 
     def _draw_ai_move(self, from_sq_str: str, to_sq_str: str) -> None:
         """Draw highlight squares and a stylish arrow for AI recommendation."""

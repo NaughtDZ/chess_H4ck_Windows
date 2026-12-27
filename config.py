@@ -103,6 +103,18 @@ COLOR_GAIN_PENDING = "#0ea5e9"       # Candidate squares while engine is thinkin
 COLOR_OVERLAY_TEXT = "#ffffff"
 COLOR_OVERLAY_TEXT_OUTLINE = "#111827"
 
+# Hover tactical preview overlay (fork)
+COLOR_CROSSHAIR = "#4ade80"              # Green hover crosshair
+COLOR_TACTICAL_SHADOW = "#0b1220"        # Dark halo behind overlay lines
+COLOR_TACTICAL_ATTACKER = "#ef4444"      # Ctrl: pieces able to attack the hovered square
+COLOR_TACTICAL_ATTACK = "#38bdf8"        # Move: attacked enemy pieces
+COLOR_TACTICAL_DEFEND = "#4ade80"        # Move: own pieces it defends
+COLOR_TACTICAL_DEFENDED_BY = "#60a5fa"   # Move: own pieces defending the destination
+COLOR_TACTICAL_PIN = "#c084fc"           # Move: pinned enemy pieces
+COLOR_TACTICAL_DISCOVERED = "#f59e0b"    # Move: discovered attacks
+COLOR_TACTICAL_LEGEND_BG = "#0b1220"
+COLOR_TACTICAL_LEGEND_OUTLINE = "#334155"
+
 # Engine Analysis Settings
 ENGINE_DEFAULT_DEPTH = 15
 ENGINE_TIME_LIMIT_MS = 500

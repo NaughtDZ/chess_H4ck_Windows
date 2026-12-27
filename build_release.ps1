@@ -21,7 +21,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.18.1"
+[string]$Version = "2.19.0"
 )
 
 $ErrorActionPreference = "Stop"
