@@ -1614,14 +1614,11 @@ class ChessOverlayApp(tk.Tk):
             self.status_bar.show_key_action("←", "无更多历史操作可撤销")
 
     def _on_key_ai_move(self, event=None) -> None:
-        """Execute AI recommended move using mouse simulation on underlying window."""
+        """Execute the AI best move for the current side (white or black)."""
         if self._shortcut_blocked(event):
             return
         if self._review_mode:
             self._review_step(1)
-            return
-        if not self.board_state.is_bottom_turn():
-            self.status_bar.show_key_action("→", "当前非我方回合，无法代走")
             return
 
         from_sq = self.engine_worker.latest_from_sq
