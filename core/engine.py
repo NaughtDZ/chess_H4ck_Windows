@@ -120,6 +120,8 @@ class EngineWorker:
         self.elo_min: int = int(config.ENGINE_ELO_MIN)
         self.elo_max: int = int(config.ENGINE_ELO_MAX)
         self.applied_strength_options: Optional[Dict[str, Any]] = None
+        self.engine_threads: int = int(config.ENGINE_THREADS)
+        self.engine_hash_mb: int = int(config.ENGINE_HASH_MB)
         self.tablebase_path: Optional[str] = None
         self.applied_tablebase_path: Optional[str] = None
 
@@ -198,8 +200,8 @@ class EngineWorker:
                 engine = chess.engine.SimpleEngine.popen_uci(config.STOCKFISH_PATH)
             try:
                 engine.configure({
-                    "Threads": config.ENGINE_THREADS,
-                    "Hash": 64,
+                    "Threads": self.engine_threads,
+                    "Hash": self.engine_hash_mb,
                 })
             except Exception:
                 pass
@@ -257,6 +259,36 @@ class EngineWorker:
         self._discard_pending_tasks({"set_strength"})
         self._queue.put(("set_strength", self.ai_unlimited, self.ai_elo))
 
+    def _apply_resource_options(self, engine=None) -> None:
+        """Apply Threads/Hash to the running engine."""
+        engine = engine or self._engine
+        if engine is None:
+            return
+        try:
+            engine.configure(
+                {
+                    "Threads": int(self.engine_threads),
+                    "Hash": int(self.engine_hash_mb),
+                }
+            )
+        except Exception as exc:
+            print(f"[Engine] Failed to apply engine resource options: {exc}")
+
+    def set_resources(self, threads: int, hash_mb: int) -> None:
+        """Queue a Threads/Hash update for the worker thread."""
+        try:
+            self.engine_threads = int(threads)
+        except (TypeError, ValueError):
+            self.engine_threads = int(config.ENGINE_THREADS)
+        try:
+            self.engine_hash_mb = int(hash_mb)
+        except (TypeError, ValueError):
+            self.engine_hash_mb = int(config.ENGINE_HASH_MB)
+        self._discard_pending_tasks({"set_resources"})
+        self._queue.put(
+            ("set_resources", self.engine_threads, self.engine_hash_mb)
+        )
+
     def set_tablebase_path(self, path: Optional[str]) -> None:
         """Change Syzygy path; options are applied on the worker thread."""
         self.tablebase_path = path or None
@@ -295,9 +327,9 @@ class EngineWorker:
                 break
             if task is None:
                 kept.append(task)
-            elif kinds is None and task[0] == "set_strength":
-                # Strength changes are configuration, not stale analysis.
-                # Keep them when a new position discards queued analysis.
+            elif kinds is None and task[0] in {"set_strength", "set_resources"}:
+                # Strength/resource changes are configuration, not stale
+                # analysis. Keep them when a new position discards queued work.
                 kept.append(task)
             elif kinds is None or task[0] in kinds:
                 continue
@@ -354,6 +386,11 @@ class EngineWorker:
                     self.ai_unlimited = unlimited
                     self.ai_elo = elo
                     self._apply_strength_options()
+                elif kind == "set_resources":
+                    _, threads, hash_mb = task
+                    self.engine_threads = threads
+                    self.engine_hash_mb = hash_mb
+                    self._apply_resource_options()
                 elif kind == "move_scores":
                     _, fen, from_square, moves, request_id = task
                     self._perform_move_scores(fen, from_square, moves, request_id)

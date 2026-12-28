@@ -116,16 +116,20 @@ COLOR_TACTICAL_LEGEND_BG = "#0b1220"
 COLOR_TACTICAL_LEGEND_OUTLINE = "#334155"
 
 # Engine Analysis Settings
+# These are the built-in defaults.  Users can adjust them at runtime from the
+# gear button (stored in .engine.ini next to the program); the settings panel
+# shows these numbers as its defaults and offers a one-click reset.
 ENGINE_DEFAULT_DEPTH = 15
 ENGINE_TIME_LIMIT_MS = 500
 ENGINE_THREADS = 2
+ENGINE_HASH_MB = 64
 # Per-candidate depth while scoring the legal destinations of the selected piece.
 # Twelve plies is plenty to rank the moves of one piece while staying responsive.
 ENGINE_MOVE_EVAL_DEPTH = 12
 # Hard safety cap for the per-destination MultiPV search.
 ENGINE_MOVE_EVAL_TIME_LIMIT_MS = 1000
-# Fixed "unlimited" search profile.  These are intentionally not user-editable:
-# deeper/time-unbounded searches can make the overlay unresponsive.
+# "Unlimited" strength search profile.  Defaults are tuned for responsiveness;
+# all of these budgets are configurable from the gear settings panel.
 ENGINE_UNLIMITED_DEPTH = 30
 ENGINE_UNLIMITED_TIME_LIMIT_MS = 1000
 ENGINE_UNLIMITED_MOVE_EVAL_DEPTH = 16

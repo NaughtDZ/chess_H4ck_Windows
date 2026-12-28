@@ -199,3 +199,7 @@ release/
 .tablebase.ini.tmp
 *.rtbw
 *.rtbz
+
+# Local engine / AI strength settings
+.engine.ini
+.engine.ini.tmp

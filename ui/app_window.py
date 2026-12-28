@@ -22,6 +22,15 @@ from core import analysis
 from core.board_state import BoardState
 from core.deep_analysis import DeepAnalysisWorker
 from core.engine import EngineWorker
+from core.engine_settings import (
+    DEEP_KEYS,
+    MAIN_KEYS,
+    REVIEW_KEYS,
+    apply_engine_settings,
+    get_engine_settings_path,
+    load_engine_settings,
+    save_engine_settings,
+)
 from core.game_record import (
     build_record_text,
     describe_last_moves,
@@ -52,6 +61,7 @@ from core.tablebase import (
 )
 from ui.status_bar import StatusBar
 from ui.board_canvas import BoardCanvas
+from ui.settings_panel import SettingsPanel
 
 
 DEFAULT_RISK_HINT = "风险: 数字=敌方攻击子数 · 越红越危险"
@@ -61,6 +71,13 @@ DEFAULT_GAIN_HINT = "收益: ×吃子 +将 #杀 叉/牵/胁 !风险 · 悬停落
 class ChessOverlayApp(tk.Tk):
     def __init__(self):
         super().__init__()
+
+        # Load persisted engine/strength settings before any analysis worker
+        # is created, so the first search already uses the saved budgets.
+        self.engine_settings_path = get_engine_settings_path()
+        self.engine_settings = apply_engine_settings(
+            load_engine_settings(self.engine_settings_path)
+        )
 
         # Window geometry
         self.win_x = 300
@@ -115,6 +132,10 @@ class ChessOverlayApp(tk.Tk):
             callback=self._on_engine_result,
             move_score_callback=self._on_move_score_result,
         )
+        self.engine_worker.ai_unlimited = bool(
+            self.engine_settings["ai_unlimited"]
+        )
+        self.engine_worker.ai_elo = int(self.engine_settings["ai_elo"])
         self.deep_analysis_worker = DeepAnalysisWorker(
             on_progress=self._on_deep_progress,
             on_done=self._on_deep_done,
@@ -152,6 +173,7 @@ class ChessOverlayApp(tk.Tk):
         self._review_analysis_running = False
         self._review_analysis_thread: Optional[threading.Thread] = None
         self.review_panel = None
+        self.settings_panel = None
 
         # Build UI Components
         self.status_bar = StatusBar(
@@ -162,7 +184,6 @@ class ChessOverlayApp(tk.Tk):
             initial_alpha=self.window_alpha,
             on_sandbox_change=self._on_sandbox_switch_change,
             on_sandbox_turn_change=self._on_sandbox_turn_change,
-            on_ai_strength_change=self._on_ai_strength_change,
             on_deep_analysis=self._on_deep_analysis_click,
             on_tablebase=self._on_tablebase_click,
             on_tablebase_clear=self._on_tablebase_clear,
@@ -172,8 +193,13 @@ class ChessOverlayApp(tk.Tk):
             on_review_toggle=self._on_review_toggle,
             on_import_pgn=self._on_import_pgn_click,
             on_import_fen=self._on_import_fen_click,
+            on_settings=self._open_settings,
         )
         self.status_bar.pack(side=tk.TOP, fill=tk.X)
+        self.status_bar.set_ai_strength_state(
+            self.engine_settings["ai_unlimited"],
+            self.engine_settings["ai_elo"],
+        )
 
         self.canvas = BoardCanvas(
             self,
@@ -319,9 +345,16 @@ class ChessOverlayApp(tk.Tk):
         self.bind_all("<End>", self._on_key_end)
 
     def _shortcut_blocked(self, event=None) -> bool:
-        """Do not steal keys while typing in the ELO entry or the LLM panel."""
+        """Do not steal keys while the settings/LLM panel or an input is active."""
         if getattr(self, "_shortcut_override", False):
             return False
+        settings_panel = getattr(self, "settings_panel", None)
+        if settings_panel is not None:
+            try:
+                if settings_panel.is_visible():
+                    return True
+            except Exception:
+                pass
         try:
             widget = self.focus_get()
         except Exception:
@@ -332,6 +365,11 @@ class ChessOverlayApp(tk.Tk):
             panel = getattr(self, "llm_panel", None)
             if panel is not None and widget.winfo_toplevel() is panel:
                 return True
+            if (
+                settings_panel is not None
+                and widget.winfo_toplevel() is settings_panel
+            ):
+                return True
             if widget.winfo_class() in {
                 "Entry", "TEntry", "Text", "Spinbox", "TSpinbox"
             }:
@@ -341,47 +379,12 @@ class ChessOverlayApp(tk.Tk):
         return False
 
     def _bind_input_focus_handling(self) -> None:
-        """Let global shortcut keys work even while the ELO entry has focus."""
-        elo_entry = self.status_bar.entry_ai_elo
-        elo_entry.bind("<KeyPress>", self._on_elo_entry_keypress, add="+")
+        """Release stale input focus when clicking elsewhere in the overlay."""
         # Clicking anywhere outside an input in the main overlay releases the
         # keyboard focus so subsequent shortcuts no longer go into the old
         # entry.  Clicks inside the LLM panel are deliberately excluded.
         self.bind_all("<Button-1>", self._on_global_main_click, add="+")
         self.bind_all("<Button-3>", self._on_global_main_click, add="+")
-
-    def _on_elo_entry_keypress(self, event):
-        """Route shortcut keys pressed in the ELO field to the overlay."""
-        if event.state & 0x4 or event.state & 0x8:  # Control / Alt shortcuts
-            return None
-        key = event.keysym.lower()
-        handlers = {
-            "r": self._on_key_reset,
-            "m": self._on_key_sandbox,
-            "t": self._on_key_toggle_turn,
-            "f": self._on_key_flip_board,
-        }
-        handler = handlers.get(key)
-        if handler is not None:
-            return self._run_shortcut_from_input(handler, event)
-        if key == "escape":
-            self.focus_set()
-            return "break"
-        return None
-
-    def _run_shortcut_from_input(self, handler, event=None):
-        """Execute a shortcut explicitly requested from the ELO entry."""
-        try:
-            self.focus_set()
-        except tk.TclError:
-            pass
-        previous = getattr(self, "_shortcut_override", False)
-        self._shortcut_override = True
-        try:
-            handler(event)
-        finally:
-            self._shortcut_override = previous
-        return "break"
 
     def _on_global_main_click(self, event) -> None:
         """Release stale text-entry focus when clicking elsewhere in the main window."""
@@ -411,6 +414,14 @@ class ChessOverlayApp(tk.Tk):
 
     def _on_key_esc(self, event=None) -> None:
         """Exit application cleanly."""
+        settings_panel = getattr(self, "settings_panel", None)
+        if settings_panel is not None:
+            try:
+                if settings_panel.is_visible():
+                    settings_panel.hide()
+                    return
+            except Exception:
+                pass
         if self._shortcut_blocked(event):
             return
         if self._review_mode:
@@ -1864,15 +1875,102 @@ class ChessOverlayApp(tk.Tk):
         # are recalculated for the newly selected side to move.
         self._trigger_analysis()
 
-    def _on_ai_strength_change(self, unlimited: bool, elo: int) -> None:
-        """Apply a new AI strength and refresh everything derived from it."""
-        self.engine_worker.set_strength(unlimited, elo)
-        # The cached result belongs to the old strength setting.
-        self._analysis_cache = None
-        self.canvas.clear_ai_recommendation()
-        self._trigger_analysis()
-        # Re-score the selected piece (if any) under the new strength.
-        self._on_selection_change(self.canvas.selected_square)
+    def _open_settings(self) -> None:
+        """Show the floating engine/strength settings overlay."""
+        if self.settings_panel is None:
+            self.settings_panel = SettingsPanel(
+                self,
+                current=self.engine_settings,
+                on_apply=self._apply_engine_settings_from_panel,
+                on_close=self._on_settings_closed,
+            )
+        try:
+            self.settings_panel.set_elo_bounds(
+                *self.engine_worker.get_elo_bounds()
+            )
+        except Exception:
+            pass
+        self.settings_panel.show(self.engine_settings)
+        self.status_bar.show_key_action("设置", "引擎与棋力设置已打开")
+
+    def _on_settings_closed(self) -> None:
+        try:
+            self.focus_set()
+        except tk.TclError:
+            pass
+
+    def _apply_engine_settings_from_panel(self, settings):
+        """Validate, persist and apply settings from the settings panel.
+
+        Returns ``(ok, message)``.  Main-analysis settings immediately refresh
+        the current position; deep/review budgets take effect on their next
+        run because those jobs launch their own Stockfish processes.
+        """
+        old = dict(self.engine_settings)
+        try:
+            normalized = save_engine_settings(
+                settings, self.engine_settings_path
+            )
+        except Exception as exc:
+            return False, f"保存设置失败：{exc}"
+        normalized = apply_engine_settings(normalized)
+        self.engine_settings = normalized
+
+        ai_changed = any(
+            old.get(key) != normalized[key]
+            for key in ("ai_unlimited", "ai_elo")
+        )
+        resources_changed = (
+            old.get("engine_threads") != normalized["engine_threads"]
+            or old.get("engine_hash_mb") != normalized["engine_hash_mb"]
+        )
+        main_changed = any(
+            old.get(key) != normalized[key] for key in MAIN_KEYS
+        )
+        deep_changed = any(
+            old.get(key) != normalized[key] for key in DEEP_KEYS
+        )
+        review_changed = any(
+            old.get(key) != normalized[key] for key in REVIEW_KEYS
+        )
+
+        if ai_changed:
+            self.engine_worker.set_strength(
+                normalized["ai_unlimited"], normalized["ai_elo"]
+            )
+        if resources_changed:
+            self.engine_worker.set_resources(
+                normalized["engine_threads"], normalized["engine_hash_mb"]
+            )
+        self.status_bar.set_ai_strength_state(
+            normalized["ai_unlimited"], normalized["ai_elo"]
+        )
+
+        if main_changed:
+            # The cached result belongs to the old strength/budget settings.
+            self._analysis_cache = None
+            self.canvas.clear_ai_recommendation()
+            self._trigger_analysis()
+            # Re-score the selected piece (if any) under the new budget.
+            self._on_selection_change(self.canvas.selected_square)
+            message = "已应用并保存，当前局面已按新设置重新分析"
+        elif deep_changed or review_changed:
+            if deep_changed and getattr(
+                self, "_deep_analysis_running", False
+            ):
+                self._cancel_deep_analysis(silent=True)
+            parts = []
+            if deep_changed:
+                parts.append("深度分析")
+            if review_changed:
+                parts.append("复盘预分析")
+            message = (
+                f"已应用并保存；{'、'.join(parts)}将在下次运行时使用新设置"
+            )
+        else:
+            message = "已应用并保存"
+        self.status_bar.show_key_action("设置", message)
+        return True, message
 
     def _on_selection_change(self, square: Optional[Tuple[int, int]]) -> None:
         """React to a piece being selected/deselected on the board."""
