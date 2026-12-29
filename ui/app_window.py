@@ -19,7 +19,7 @@ import chess
 
 import config
 from core import analysis
-from core.board_state import BoardState
+from core.board_state import BoardState, PIECE_NAMES_ZH
 from core.deep_analysis import DeepAnalysisWorker
 from core.engine import EngineWorker
 from core.engine_settings import (
@@ -476,7 +476,11 @@ class ChessOverlayApp(tk.Tk):
         self.canvas.clear_selection()
         self.canvas.redraw()
         self.status_bar.update_mode(is_sandbox, is_review=False)
-        mode_text = "开启自由沙盒编辑 (右键可删子)" if is_sandbox else "关闭沙盒，进入对局模式"
+        mode_text = (
+            "开启自由沙盒编辑 (右键删子/空格加兵 · 滚轮换子)"
+            if is_sandbox
+            else "关闭沙盒，进入对局模式"
+        )
         self.status_bar.show_key_action("M", mode_text)
         self._trigger_analysis()
         self._render_analysis_ui()
@@ -1843,11 +1847,28 @@ class ChessOverlayApp(tk.Tk):
         # Refresh the selected piece's gain request (or the off-layer hint).
         self._on_selection_change(self.canvas.selected_square)
 
-    def _on_sandbox_board_edited(self, square) -> None:
-        """Right-click deletion in sandbox changed the position."""
+    def _on_sandbox_board_edited(
+        self, square, action: str = "delete", piece: Optional[str] = None
+    ) -> None:
+        """React to a sandbox right-click/wheel edit."""
         try:
             sq_name = BoardState.coords_to_algebraic(*square)
-            self.status_bar.show_key_action("删除", f"已移除 {sq_name}")
+            if action == "add":
+                color_name = "白" if piece and piece.isupper() else "黑"
+                piece_name = PIECE_NAMES_ZH.get((piece or "").upper(), "兵")
+                self.status_bar.show_key_action(
+                    "右键", f"已添加{color_name}{piece_name} {sq_name}"
+                )
+            elif action == "cycle":
+                records = self.board_state.get_sandbox_history()
+                label = (
+                    records[-1].san
+                    if records and records[-1].is_edit and records[-1].san
+                    else f"切换 {sq_name}"
+                )
+                self.status_bar.show_key_action("滚轮", label)
+            else:
+                self.status_bar.show_key_action("删除", f"已移除 {sq_name}")
         except Exception:
             pass
         self.canvas.clear_ai_recommendation()

@@ -9,6 +9,20 @@ import chess
 from core.game_record import MoveRecord
 
 
+# Sandbox piece-cycle order (same colour, wrapping).  Scrolling up moves
+# forward; scrolling down moves backward.  Pawns promoted to a non-king piece
+# can therefore be reached just by cycling the piece on the promotion square.
+PIECE_CYCLE_ORDER = ("P", "N", "B", "R", "Q", "K")
+PIECE_NAMES_ZH = {
+    "P": "兵",
+    "N": "马",
+    "B": "象",
+    "R": "车",
+    "Q": "后",
+    "K": "王",
+}
+
+
 class BoardState:
     def __init__(self, bottom_color: chess.Color = chess.WHITE):
         """
@@ -128,8 +142,20 @@ class BoardState:
         """Get piece symbol at (file, rank) or None."""
         return self.grid.get((file_idx, rank_idx))
 
-    def set_piece(self, file_idx: int, rank_idx: int, piece_symbol: Optional[str]) -> None:
-        """Set piece symbol at (file, rank) in sandbox mode."""
+    def set_piece(
+        self,
+        file_idx: int,
+        rank_idx: int,
+        piece_symbol: Optional[str],
+        *,
+        label: Optional[str] = None,
+    ) -> None:
+        """Set piece symbol at (file, rank), recording the edit for sandbox undo.
+
+        ``label`` overrides the human-readable sandbox record text (used by
+        the wheel-driven piece cycling); existing callers keep the default
+        ``删除`` / ``放置`` wording.
+        """
         if self.grid.get((file_idx, rank_idx)) == piece_symbol:
             return
         old_piece = self.grid.get((file_idx, rank_idx))
@@ -142,10 +168,11 @@ class BoardState:
         # sandbox position no longer matches the played game.
         self.move_history.clear()
         square_name = self.coords_to_algebraic(file_idx, rank_idx)
-        if piece_symbol is None:
-            label = f"删除 {square_name}"
-        else:
-            label = f"放置 {piece_symbol}{square_name}"
+        if label is None:
+            if piece_symbol is None:
+                label = f"删除 {square_name}"
+            else:
+                label = f"放置 {piece_symbol}{square_name}"
         self.sandbox_history.append(
             MoveRecord(
                 color=self.turn,
@@ -159,6 +186,42 @@ class BoardState:
                 is_edit=True,
             )
         )
+
+    def cycle_piece(
+        self, file_idx: int, rank_idx: int, step: int = 1
+    ) -> Optional[str]:
+        """Cycle a sandbox piece to the next/previous same-colour type.
+
+        The order is ``P → N → B → R → Q → K → P``; scrolling down uses the
+        reverse order.  Returns the new piece symbol, or None when there is
+        no piece or the app is not in sandbox mode.
+        """
+        if not self.sandbox_mode:
+            return None
+        piece = self.grid.get((file_idx, rank_idx))
+        if not piece:
+            return None
+        upper = piece.upper()
+        if upper not in PIECE_CYCLE_ORDER:
+            return None
+        steps = int(step)
+        if steps == 0:
+            return piece
+        index = PIECE_CYCLE_ORDER.index(upper)
+        new_index = (index + steps) % len(PIECE_CYCLE_ORDER)
+        new_upper = PIECE_CYCLE_ORDER[new_index]
+        new_piece = new_upper if piece.isupper() else new_upper.lower()
+        square_name = self.coords_to_algebraic(file_idx, rank_idx)
+        self.set_piece(
+            file_idx,
+            rank_idx,
+            new_piece,
+            label=(
+                f"切换 {square_name}: {PIECE_NAMES_ZH[upper]} → "
+                f"{PIECE_NAMES_ZH[new_upper]}"
+            ),
+        )
+        return new_piece
 
     def move_piece(
         self,

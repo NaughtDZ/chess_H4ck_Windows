@@ -122,7 +122,7 @@ def build_position_messages(context: Dict[str, Any]) -> List[Dict[str, str]]:
         )
         if context.get("review_source_kind") == "sandbox":
             lines.append(
-                "【说明】当前复盘来自沙盒记录：`— 删除/放置/切换走棋方` 是编辑步骤，"
+                "【说明】当前复盘来自沙盒记录：`— 删除/放置/切换棋子/切换走棋方` 是编辑步骤，"
                 "也属于局面历史；`最近走法` 之外不要猜测未给出的走法。"
             )
         lines.append("只根据以上窗口和 FEN 分析，不要猜测窗口之外的走法。")
@@ -527,7 +527,7 @@ def chat_completion(
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json" if stream else "application/json",
-            "User-Agent": "ChessAssistant/2.20",
+            "User-Agent": "ChessAssistant/2.21",
     }
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"

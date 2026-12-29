@@ -29,7 +29,9 @@ class BoardCanvas(tk.Canvas):
         board_state: BoardState,
         on_move_callback: Callable[[Tuple[int, int], Tuple[int, int]], None],
         on_selection_change: Optional[Callable[[Optional[Tuple[int, int]]], None]] = None,
-        on_board_edit: Optional[Callable[[Tuple[int, int]], None]] = None,
+        on_board_edit: Optional[
+            Callable[[Tuple[int, int], str, Optional[str]], None]
+        ] = None,
         on_move_hover: Optional[Callable[[Optional[Tuple[int, int]]], None]] = None,
     ):
         super().__init__(
@@ -74,10 +76,20 @@ class BoardCanvas(tk.Canvas):
 
         # Bindings
         self.bind("<Configure>", self._on_resize)
+        self.bind("<Destroy>", self._on_destroy)
         self.bind("<Button-1>", self._on_mouse_down)
         self.bind("<B1-Motion>", self._on_mouse_drag)
         self.bind("<ButtonRelease-1>", self._on_mouse_up)
-        self.bind("<Button-3>", self._on_right_click)  # Right click to remove piece in sandbox
+        self.bind("<Button-3>", self._on_right_click)  # Sandbox: delete piece / add pawn
+        self.bind("<MouseWheel>", self._on_mouse_wheel)
+        try:
+            windowing_system = self.tk.call("tk", "windowingsystem")
+        except tk.TclError:
+            windowing_system = ""
+        if windowing_system not in {"win32", "aqua"}:
+            # X11 reports wheel notches as Button-4/5 instead of MouseWheel.
+            self.bind("<Button-4>", lambda event: self._on_mouse_wheel_step(1))
+            self.bind("<Button-5>", lambda event: self._on_mouse_wheel_step(-1))
         self.bind("<Motion>", self._on_mouse_move)
         self.bind("<Leave>", self._on_mouse_leave)
         self.bind("<FocusOut>", self._on_focus_out)
@@ -102,6 +114,16 @@ class BoardCanvas(tk.Canvas):
     def _run_resize_redraw(self) -> None:
         self._resize_redraw_job = None
         self.redraw()
+
+    def _on_destroy(self, event=None) -> None:
+        """Cancel a pending coalesced resize redraw when the canvas goes away."""
+        job = self._resize_redraw_job
+        self._resize_redraw_job = None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Public visual-state API
@@ -1356,12 +1378,17 @@ class BoardCanvas(tk.Canvas):
             self.redraw()
 
     def _on_right_click(self, event) -> None:
-        """In sandbox mode, right click deletes the piece on that square."""
+        """Sandbox right click: delete a piece, or add a pawn on an empty square."""
         if not self.board_state.sandbox_mode:
             return
         sq = self.get_square_from_pixel(event.x, event.y)
-        if sq and self.board_state.get_piece(*sq) is not None:
+        if not sq:
+            return
+        current_piece = self.board_state.get_piece(*sq)
+        if current_piece is not None:
             self.board_state.set_piece(sq[0], sq[1], None)
+            action = "delete"
+            affected_piece = current_piece
             selection_changed = self.selected_square == sq
             if selection_changed:
                 self.selected_square = None
@@ -1370,5 +1397,45 @@ class BoardCanvas(tk.Canvas):
             self.redraw()
             if selection_changed:
                 self._notify_selection()
-            if self.on_board_edit:
-                self.on_board_edit(sq)
+        else:
+            # Add a pawn of the side currently to move (not the player's
+            # colour): the sandbox white/black turn switch decides this.
+            pawn = "P" if self.board_state.turn == chess.WHITE else "p"
+            self.board_state.set_piece(sq[0], sq[1], pawn)
+            action = "add"
+            affected_piece = pawn
+            self.clear_move_scores(redraw=False)
+            self.redraw()
+        if self.on_board_edit:
+            self.on_board_edit(sq, action, affected_piece)
+
+    def _on_mouse_wheel(self, event):
+        """Cycle the selected sandbox piece with the mouse wheel."""
+        delta = getattr(event, "delta", 0)
+        if not delta:
+            return None
+        return self._on_mouse_wheel_step(1 if delta > 0 else -1)
+
+    def _on_mouse_wheel_step(self, step: int):
+        """Handle one wheel notch (Windows delta or X11 Button-4/5)."""
+        if not self.board_state.sandbox_mode:
+            return None
+        if self.selected_square is None or self.dragged_piece is not None:
+            return None
+        self._cycle_selected_piece(step)
+        return "break"
+
+    def _cycle_selected_piece(self, step: int) -> Optional[str]:
+        """Cycle the selected piece to the next same-colour type."""
+        if self.selected_square is None or not self.board_state.sandbox_mode:
+            return None
+        new_piece = self.board_state.cycle_piece(
+            self.selected_square[0], self.selected_square[1], step
+        )
+        if new_piece is None:
+            return None
+        self.clear_move_scores(redraw=False)
+        self.redraw()
+        if self.on_board_edit:
+            self.on_board_edit(self.selected_square, "cycle", new_piece)
+        return new_piece
