@@ -155,6 +155,10 @@ class ChessOverlayApp(tk.Tk):
         # sandbox-hint switches and F flip show/hide the hint instantly without
         # another engine search.
         self._analysis_cache: Optional[tuple] = None
+        # Continuation PV for the Shift arrows and the MultiPV lines used by
+        # the review suggestion panel: (fen, payload).
+        self._analysis_pv_cache: Optional[tuple] = None
+        self._analysis_lines_cache: Optional[tuple] = None
         # Created lazily by the AI点评 button; hidden by default.
         self.llm_panel = None
         self._shortcut_override = False
@@ -893,6 +897,24 @@ class ChessOverlayApp(tk.Tk):
             from_sq,
             to_sq,
         )
+        pv = [str(uci) for uci in (result.get("pv") or []) if uci]
+        self._analysis_pv_cache = (fen, tuple(pv)) if pv else None
+        if self.__dict__.get("_review_mode", False) and pv:
+            # Manual deep analysis can own the display while the shallow
+            # MultiPV result is ignored; still show its line rather than an
+            # endless "calculating" state when no 3-line cache exists yet.
+            lines_cache = self.__dict__.get("_analysis_lines_cache")
+            if lines_cache is None or lines_cache[0] != fen:
+                self._analysis_lines_cache = (
+                    fen,
+                    (
+                        {
+                            "pv": pv,
+                            "white_cp": result.get("white_cp"),
+                            "white_mate": result.get("white_mate"),
+                        },
+                    ),
+                )
         self._render_analysis_ui()
         elapsed = result.get("elapsed")
         elapsed_label = f"{elapsed:.1f}s" if elapsed is not None else "—"
@@ -1015,6 +1037,7 @@ class ChessOverlayApp(tk.Tk):
                 on_exit=self._exit_review_mode,
                 on_copy_fen=self._review_copy_fen,
                 on_export_pgn=self._review_export_pgn,
+                on_suggestion_click=self._on_review_suggestion_click,
             )
         return self.review_panel
 
@@ -1140,6 +1163,8 @@ class ChessOverlayApp(tk.Tk):
         self.board_state = state
         self.canvas.board_state = state
         self._analysis_cache = None
+        self._analysis_pv_cache = None
+        self._analysis_lines_cache = None
         self._active_score_request_id = None
         self._active_score_key = None
         self.engine_worker.cancel_move_scores()
@@ -1401,12 +1426,46 @@ class ChessOverlayApp(tk.Tk):
                 ("review_analysis_error", job_id, str(exc))
             )
 
+    def _play_review_move(self, move: Optional[chess.Move]) -> bool:
+        """Play one legal move from the selected review position as a variation."""
+        if not self._review_mode or self._review_game is None:
+            return False
+        board = self.board_state.get_board_copy()
+        if move is None or move not in board.legal_moves:
+            self.canvas.clear_selection()
+            self.canvas.clear_ai_recommendation()
+            self.canvas.redraw()
+            self._set_overlay_hint(
+                "变体只能走合法着法；请重新选择棋子",
+                config.COLOR_STATUS_WARNING,
+            )
+            self._review_message("变体只能走合法着法；请重新选择棋子")
+            return False
+
+        if self._review_variation_anchor is None:
+            self._review_variation_anchor = self._review_current_ply
+            self._review_variation = []
+            self._review_variation_index = 0
+        if self._review_variation_index < len(self._review_variation):
+            del self._review_variation[self._review_variation_index:]
+        try:
+            record = record_from_board_move(board, move)
+        except Exception as exc:
+            self._review_message(f"无法记录变体走法：{exc}")
+            return False
+        self._review_variation.append(record)
+        self._set_review_variation_index(len(self._review_variation))
+        self._review_message(
+            f"变体: {record.text} · 点击主线任意着法或「返回主线」"
+        )
+        return True
+
     def _play_review_variation_move(
         self,
         from_sq: Tuple[int, int],
         to_sq: Tuple[int, int],
     ) -> None:
-        """Play a legal move from the selected review position into a variation."""
+        """Build and play a board-selected legal move in review mode."""
         if not self._review_mode or self._review_game is None:
             return
         board = self.board_state.get_board_copy()
@@ -1424,33 +1483,67 @@ class ChessOverlayApp(tk.Tk):
             move = chess.Move.from_uci(f"{from_alg}{to_alg}{promotion or ''}")
         except Exception:
             move = None
-        if move is None or move not in board.legal_moves:
-            self.canvas.clear_selection()
-            self.canvas.clear_ai_recommendation()
-            self.canvas.redraw()
-            self._set_overlay_hint(
-                "变体只能走合法着法；请重新选择棋子",
-                config.COLOR_STATUS_WARNING,
-            )
-            self._review_message("变体只能走合法着法；请重新选择棋子")
-            return
+        self._play_review_move(move)
 
-        if self._review_variation_anchor is None:
-            self._review_variation_anchor = self._review_current_ply
-            self._review_variation = []
-            self._review_variation_index = 0
-        if self._review_variation_index < len(self._review_variation):
-            del self._review_variation[self._review_variation_index:]
-        try:
-            record = record_from_board_move(board, move)
-        except Exception as exc:
-            self._review_message(f"无法记录变体走法：{exc}")
+    def _on_review_suggestion_click(self, uci: str) -> None:
+        """Play the first move of a clicked engine suggestion line."""
+        if not self._review_mode or self._review_game is None:
             return
-        self._review_variation.append(record)
-        self._set_review_variation_index(len(self._review_variation))
-        self._review_message(
-            f"变体: {record.text} · 点击主线任意着法或「返回主线」"
-        )
+        fen = self.board_state.get_fen()
+        cache = getattr(self, "_analysis_lines_cache", None)
+        if cache is None or cache[0] != fen:
+            self._review_message("引擎建议正在更新，请稍候…")
+            return
+        try:
+            move = chess.Move.from_uci(str(uci))
+        except Exception:
+            move = None
+        allowed = {
+            str(line.get("pv")[0])
+            for line in cache[1]
+            if line.get("pv")
+        }
+        if (
+            move is None
+            or str(uci) not in allowed
+            or move not in self.board_state.get_board_copy().legal_moves
+        ):
+            self._review_message("该建议已过期，正在重新计算…")
+            self._trigger_analysis()
+            return
+        self._play_review_move(move)
+
+    def _render_review_suggestions(self) -> None:
+        """Format the cached MultiPV lines into the three review panel rows."""
+        panel = getattr(self, "review_panel", None)
+        if panel is None or not self._review_mode:
+            return
+        fen = self.board_state.get_fen()
+        cache = getattr(self, "_analysis_lines_cache", None)
+        if cache is None or cache[0] != fen:
+            panel.set_suggestions([], "正在计算引擎建议变式…")
+            return
+        board = self.board_state.get_board_copy()
+        if board.is_game_over():
+            panel.set_suggestions([], "对局已结束")
+            return
+        max_plies = max(1, int(getattr(config, "REVIEW_SUGGESTION_PLIES", 8)))
+        suggestions = []
+        for line in list(cache[1] or [])[:3]:
+            pv = list(line.get("pv") or [])
+            if not pv:
+                continue
+            san_line = analysis.format_pv_san_line(board, pv, max_plies)
+            if not san_line:
+                continue
+            eval_text = analysis.format_score(
+                line.get("white_cp"), line.get("white_mate"), 2
+            )
+            suggestions.append((f"白 {eval_text}  {san_line}", str(pv[0])))
+        if suggestions:
+            panel.set_suggestions(suggestions, "点击任一条走第一步")
+        else:
+            panel.set_suggestions([], "暂无可用建议")
 
     def _review_step(self, delta: int) -> None:
         if not self._review_mode or self._review_game is None:
@@ -1512,6 +1605,8 @@ class ChessOverlayApp(tk.Tk):
         )
         self._sync_sandbox_switches_to_canvas(redraw=False)
         self._analysis_cache = None
+        self._analysis_pv_cache = None
+        self._analysis_lines_cache = None
         self._active_score_request_id = None
         self._active_score_key = None
         self.engine_worker.cancel_move_scores()
@@ -1743,6 +1838,14 @@ class ChessOverlayApp(tk.Tk):
         """Send current FEN to Stockfish background worker."""
         self._cancel_deep_analysis(silent=True)
         fen = self.board_state.get_fen()
+        self._analysis_pv_cache = None
+        self._analysis_lines_cache = None
+        review_mode = bool(self.__dict__.get("_review_mode", False))
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None:
+            canvas.set_pv_preview(None, [], redraw=False)
+        if review_mode:
+            self._render_review_suggestions()
         self._tablebase_result = None
         self._tablebase_fen = None
         try:
@@ -1761,7 +1864,7 @@ class ChessOverlayApp(tk.Tk):
             self._render_analysis_ui()
             self.status_bar.show_key_action("残局库", tb_result.detail)
         else:
-            cache = self._analysis_cache
+            cache = self.__dict__.get("_analysis_cache")
             if cache is not None and str(cache[2]).startswith("TB "):
                 self._analysis_cache = (fen, None, "分析中", None, None)
                 self._render_analysis_ui()
@@ -1770,7 +1873,9 @@ class ChessOverlayApp(tk.Tk):
         # turn after T, R, undo, sandbox moves, etc.
         self.status_bar.set_sandbox_turn(self.board_state.turn == chess.WHITE)
         is_bottom = self.board_state.is_bottom_turn()
-        self.engine_worker.request_analysis(fen, is_bottom)
+        self.engine_worker.request_analysis(
+            fen, is_bottom, multipv=3 if review_mode else 1
+        )
 
     # ------------------------------------------------------------------
     # Overlay layer orchestration
@@ -1826,6 +1931,19 @@ class ChessOverlayApp(tk.Tk):
             return
 
         hint_visible = self._hint_visible_for_current_state()
+        pv_cache = self.__dict__.get("_analysis_pv_cache")
+        pv_moves: tuple = ()
+        if pv_cache is not None and pv_cache[0] == fen:
+            pv_moves = tuple(pv_cache[1] or ())
+        # Shift continuation arrows belong to live/sandbox play; review mode
+        # uses the three engine-suggestion lines instead.
+        review_mode = bool(self.__dict__.get("_review_mode", False))
+        show_pv = bool(hint_visible and not review_mode)
+        self.canvas.set_pv_preview(
+            fen if show_pv else None,
+            list(pv_moves) if show_pv else [],
+            redraw=False,
+        )
         self.status_bar.update_ai_analysis(
             best_move,
             eval_str,
@@ -1837,6 +1955,8 @@ class ChessOverlayApp(tk.Tk):
             self.canvas.set_ai_recommendation(from_sq, to_sq)
         else:
             self.canvas.clear_ai_recommendation()
+        if review_mode:
+            self._render_review_suggestions()
 
     def _on_sandbox_switch_change(self) -> None:
         """One of the four sandbox checkboxes changed."""
@@ -2140,6 +2260,13 @@ class ChessOverlayApp(tk.Tk):
         to_sq: Optional[str],
     ) -> None:
         """Called on the worker thread: enqueue for the Tk main thread."""
+        pv = list(getattr(self.engine_worker, "latest_pv", []) or [])
+        lines = [
+            dict(line)
+            for line in (
+                getattr(self.engine_worker, "latest_analysis_lines", []) or []
+            )
+        ]
         self._engine_events.put(
             (
                 "analysis",
@@ -2148,6 +2275,8 @@ class ChessOverlayApp(tk.Tk):
                 from_sq,
                 to_sq,
                 self.engine_worker.latest_analysis_fen,
+                pv,
+                lines,
             )
         )
 
@@ -2175,7 +2304,28 @@ class ChessOverlayApp(tk.Tk):
 
                 kind = event[0]
                 if kind == "analysis":
-                    _, best_move, eval_str, from_sq, to_sq, fen = event
+                    if len(event) >= 8:
+                        (
+                            _,
+                            best_move,
+                            eval_str,
+                            from_sq,
+                            to_sq,
+                            fen,
+                            pv,
+                            lines,
+                        ) = event[:8]
+                    else:
+                        (
+                            _,
+                            best_move,
+                            eval_str,
+                            from_sq,
+                            to_sq,
+                            fen,
+                        ) = event[:6]
+                        pv = []
+                        lines = []
                     # Ignore results for a position we have already left.
                     if fen is not None and fen != self.board_state.get_fen():
                         continue
@@ -2195,6 +2345,12 @@ class ChessOverlayApp(tk.Tk):
                         and tb_result is not None
                     ):
                         display_eval = tb_result.text
+                    self._analysis_pv_cache = (
+                        (fen, tuple(pv)) if pv else None
+                    )
+                    self._analysis_lines_cache = (
+                        (fen, tuple(lines)) if lines else None
+                    )
                     self._update_ui_with_analysis(
                         best_move, display_eval, from_sq, to_sq
                     )

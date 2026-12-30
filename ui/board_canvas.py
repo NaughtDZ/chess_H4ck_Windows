@@ -66,6 +66,11 @@ class BoardCanvas(tk.Canvas):
         self.gain_layer_enabled: bool = True
         self.hover_square: Optional[Tuple[int, int]] = None
         self.ctrl_held: bool = False
+        self.shift_held: bool = False
+        # Continuation PV for the Shift preview: (fen, [uci, ...]).
+        self.pv_fen: Optional[str] = None
+        self.pv_moves: List[str] = []
+        self._pv_entries = []
         # Sandbox-only per-color switches (set by the app from the status bar).
         self.sandbox_layers_enabled: Dict[chess.Color, bool] = {
             chess.WHITE: True,
@@ -96,6 +101,9 @@ class BoardCanvas(tk.Canvas):
         for key in ("Control_L", "Control_R"):
             self.bind_all(f"<KeyPress-{key}>", self._on_ctrl_press)
             self.bind_all(f"<KeyRelease-{key}>", self._on_ctrl_release)
+        for key in ("Shift_L", "Shift_R"):
+            self.bind_all(f"<KeyPress-{key}>", self._on_shift_press)
+            self.bind_all(f"<KeyRelease-{key}>", self._on_shift_release)
 
     @property
     def square_size(self) -> float:
@@ -140,6 +148,25 @@ class BoardCanvas(tk.Canvas):
         self.ai_from_sq = None
         self.ai_to_sq = None
         self.redraw()
+
+    def set_pv_preview(
+        self,
+        fen: Optional[str],
+        moves: Optional[List[str]],
+        redraw: bool = True,
+    ) -> None:
+        """Store the continuation PV drawn while Shift is held."""
+        self.pv_fen = fen
+        self.pv_moves = list(moves or [])
+        if redraw:
+            self.redraw()
+
+    def clear_pv_preview(self, redraw: bool = True) -> None:
+        """Drop the continuation PV (e.g. when leaving review/live mode)."""
+        self.pv_fen = None
+        self.pv_moves = []
+        if redraw:
+            self.redraw()
 
     def set_move_scores(
         self, fen: str, from_square: str, scores: Optional[Dict[int, analysis.MoveScore]]
@@ -197,13 +224,23 @@ class BoardCanvas(tk.Canvas):
         except Exception:
             square = None
         ctrl = bool(getattr(event, "state", 0) & 0x4)
-        if square != self.hover_square or ctrl != self.ctrl_held:
+        shift = bool(getattr(event, "state", 0) & 0x1)
+        if (
+            square != self.hover_square
+            or ctrl != self.ctrl_held
+            or shift != self.shift_held
+        ):
             changed_square = square != self.hover_square
+            shift_changed = shift != self.shift_held
             self.hover_square = square
             self.ctrl_held = ctrl
+            self.shift_held = shift
             if changed_square:
                 self._notify_move_hover()
-            self._refresh_tactical_overlay()
+            if shift_changed:
+                self.redraw()
+            else:
+                self._refresh_tactical_overlay()
 
     def _on_mouse_leave(self, event=None) -> None:
         if self.hover_square is not None or self.ctrl_held:
@@ -228,11 +265,27 @@ class BoardCanvas(tk.Canvas):
             if self.hover_square is not None:
                 self._refresh_tactical_overlay()
 
+    def _on_shift_press(self, event=None) -> None:
+        if not self.shift_held:
+            self.shift_held = True
+            self.redraw()
+
+    def _on_shift_release(self, event=None) -> None:
+        # Do not trust the release event's modifier state (Windows may still
+        # report Shift as held while processing the release).
+        if self.shift_held:
+            self.shift_held = False
+            self.redraw()
+
     def _on_focus_out(self, event=None) -> None:
+        shift_was_held = self.shift_held
+        self.shift_held = False
         if self.ctrl_held:
             self.ctrl_held = False
             if self.hover_square is not None:
                 self._refresh_tactical_overlay()
+        if shift_was_held:
+            self.redraw()
 
     def _reset_drag_state(self) -> None:
         self.dragged_piece = None
@@ -991,6 +1044,7 @@ class BoardCanvas(tk.Canvas):
     def redraw(self) -> None:
         """Full redraw of board, layers, highlights, pieces and labels."""
         self.delete("all")
+        self._pv_entries = []
 
         sq_size = self.square_size
         if sq_size <= 0:
@@ -1114,7 +1168,10 @@ class BoardCanvas(tk.Canvas):
                 anchor="ne",
             )
 
-        # ----- 4. AI recommended move highlight & arrow -----------------
+        # ----- 4. Shift continuation PV arrows (under pieces/red arrow) ---
+        self._draw_pv_arrows(board)
+
+        # ----- 4b. AI recommended move highlight & arrow ----------------
         if self.ai_from_sq and self.ai_to_sq:
             self._draw_ai_move(self.ai_from_sq, self.ai_to_sq)
 
@@ -1222,6 +1279,7 @@ class BoardCanvas(tk.Canvas):
                             anchor="nw",
                         )
 
+        self._draw_pv_labels()
         self._refresh_tactical_overlay()
 
     def _draw_ai_move(self, from_sq_str: str, to_sq_str: str) -> None:
@@ -1269,6 +1327,103 @@ class BoardCanvas(tk.Canvas):
                 width=4,
                 capstyle=tk.ROUND,
                 joinstyle=tk.ROUND,
+            )
+
+    def _draw_pv_arrows(self, board: chess.Board) -> None:
+        """Draw the continuation PV as muted, thick arrows while Shift is held.
+
+        The first PV move is already represented by the red recommendation
+        arrow, so only the following plies are drawn (labelled 2, 3, ...).
+        White moves and Black moves use the two configurable PV colours.
+        """
+        if not self.shift_held or not self.pv_moves:
+            return
+        if self.pv_fen != self.board_state.get_fen():
+            return
+        if self.dragged_piece is not None and self.drag_moved:
+            return
+        try:
+            sim = board.copy(stack=False)
+        except Exception:
+            return
+        sq = self.square_size
+        if sq <= 0:
+            return
+        try:
+            continuation = max(1, int(config.PV_PREVIEW_PLIES))
+        except (TypeError, ValueError):
+            continuation = 6
+        width = max(5, int(round(sq * 0.085)))
+        arrowshape = (
+            max(10, int(round(sq * 0.20))),
+            max(13, int(round(sq * 0.24))),
+            max(3, int(round(sq * 0.065))),
+        )
+        for index, raw_uci in enumerate(self.pv_moves[: continuation + 1]):
+            try:
+                move = chess.Move.from_uci(str(raw_uci))
+                if move not in sim.legal_moves:
+                    break
+            except Exception:
+                break
+            if index == 0:
+                # Red recommendation arrow already shows the first move.
+                sim.push(move)
+                continue
+            base_color = (
+                config.COLOR_PV_WHITE
+                if sim.turn == chess.WHITE
+                else config.COLOR_PV_BLACK
+            )
+            # Tk canvas lines have no alpha channel; blending with the board
+            # background gives the continuation a translucent, muted look.
+            color = self._blend(config.COLOR_BOARD_BG, base_color, 0.72)
+            points = self._tactical_arrow_points(
+                move.from_square, move.to_square, 0.22, 0.24, 0.0
+            )
+            if points is not None:
+                self.create_line(
+                    *points,
+                    arrow=tk.LAST,
+                    arrowshape=arrowshape,
+                    fill=color,
+                    width=width,
+                    stipple="gray50",
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                    tags=("pv_arrow", f"pv_ply_{index + 1}"),
+                )
+                self._pv_entries.append((points, color, str(index + 1)))
+            sim.push(move)
+
+    def _draw_pv_labels(self) -> None:
+        """Draw order badges on top of pieces for the Shift PV arrows."""
+        if not self._pv_entries:
+            return
+        sq = self.square_size
+        size = max(16, int(round(sq * 0.24)))
+        font = ("Segoe UI", max(7, int(round(sq * 0.14))), "bold")
+        for points, color, label in self._pv_entries:
+            x1, y1, x2, y2 = points
+            mx = (x1 + x2) / 2.0
+            my = (y1 + y2) / 2.0
+            self.create_rectangle(
+                mx - size / 2.0,
+                my - size / 2.0,
+                mx + size / 2.0,
+                my + size / 2.0,
+                fill="#0b0f16",
+                outline=color,
+                width=1,
+                tags="pv_label",
+            )
+            self.create_text(
+                mx,
+                my,
+                text=label,
+                font=font,
+                fill=color,
+                tags="pv_label",
             )
 
     # ------------------------------------------------------------------

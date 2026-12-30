@@ -113,6 +113,11 @@ class EngineWorker:
         self.latest_to_sq: Optional[str] = None
         self.latest_eval_str: str = "就绪"
         self.latest_analysis_fen: Optional[str] = None
+        self.latest_pv: List[str] = []
+        # Top MultiPV lines for the most recent main analysis.  Each entry is
+        # {"pv": [uci, ...], "depth": int|None, "white_cp": int|None,
+        #  "white_mate": int|None}; review mode uses three of them.
+        self.latest_analysis_lines: List[Dict[str, Any]] = []
         # AI playing strength.  Stockfish reports its real UCI_Elo range at
         # startup; these values are fallbacks until then.
         self.ai_unlimited: bool = bool(config.DEFAULT_AI_UNLIMITED)
@@ -338,13 +343,22 @@ class EngineWorker:
         for task in kept:
             self._queue.put(task)
 
-    def request_analysis(self, fen: str, is_bottom_turn: bool) -> None:
+    def request_analysis(
+        self, fen: str, is_bottom_turn: bool, multipv: int = 1
+    ) -> None:
         """
         Queue a new position for analysis.
         Clears pending outdated requests to keep analysis real-time.
+
+        ``multipv`` > 1 asks Stockfish for several candidate lines in the
+        same search (review mode uses 3); the normal live hint stays at 1.
         """
+        try:
+            line_count = max(1, min(5, int(multipv)))
+        except (TypeError, ValueError):
+            line_count = 1
         self._discard_pending_tasks()
-        self._queue.put(("analysis", fen, is_bottom_turn))
+        self._queue.put(("analysis", fen, is_bottom_turn, line_count))
 
     def request_move_scores(
         self,
@@ -379,8 +393,12 @@ class EngineWorker:
 
                 kind = task[0]
                 if kind == "analysis":
-                    _, fen, is_bottom_turn = task
-                    self._perform_analysis(fen, is_bottom_turn)
+                    if len(task) >= 4:
+                        _, fen, is_bottom_turn, multipv = task[:4]
+                    else:
+                        _, fen, is_bottom_turn = task[:3]
+                        multipv = 1
+                    self._perform_analysis(fen, is_bottom_turn, multipv)
                 elif kind == "set_strength":
                     _, unlimited, elo = task
                     self.ai_unlimited = unlimited
@@ -403,8 +421,14 @@ class EngineWorker:
     # Analysis
     # ------------------------------------------------------------------
 
-    def _perform_analysis(self, fen: str, is_bottom_turn: bool) -> None:
-        """Analyze the position with Stockfish, with crash tolerance/recovery."""
+    def _perform_analysis(
+        self, fen: str, is_bottom_turn: bool, multipv: int = 1
+    ) -> None:
+        """Analyze the position with Stockfish, with crash tolerance/recovery.
+
+        The complete best PV is kept for the Shift preview, and ``multipv``
+        candidate lines are captured for review-mode suggestions.
+        """
         if not self._engine:
             if not self._init_engine():
                 return
@@ -419,15 +443,25 @@ class EngineWorker:
             if not board.is_valid():
                 # Sandbox positions without both kings etc. cannot be analyzed
                 # by a real chess engine.
-                self._emit_analysis(fen, None, "自定义局面", None, None)
+                self._emit_analysis(
+                    fen, None, "自定义局面", None, None, pv=[], lines=[]
+                )
                 return
 
+            try:
+                line_count = max(1, min(5, int(multipv)))
+            except (TypeError, ValueError):
+                line_count = 1
             with self._lock:
                 self._apply_tablebase_options()
-                info = self._engine.analyse(
+                raw_infos = self._engine.analyse(
                     board,
                     analysis_limit(self.ai_unlimited),
+                    multipv=line_count,
                 )
+            infos = raw_infos if isinstance(raw_infos, list) else [raw_infos]
+            infos = [info for info in infos if isinstance(info, dict)]
+            info = infos[0] if infos else {}
 
             pov_score = info.get("score")
             if pov_score is not None:
@@ -440,19 +474,48 @@ class EngineWorker:
             if depth is not None:
                 eval_str = f"{eval_str} · d{depth}"
 
-            # Always extract the PV's first move.  The UI decides whether to
-            # show it (normal mode: only for the bottom side; sandbox mode: per
-            # color switch), so switching those toggles or flipping the board
-            # never needs another engine search.
-            pv = info.get("pv") or []
+            lines: List[Dict[str, Any]] = []
+            for line_info in infos:
+                line_pv = line_info.get("pv") or []
+                if not line_pv:
+                    continue
+                line_score = line_info.get("score")
+                white_cp = None
+                white_mate = None
+                if line_score is not None:
+                    white_score = line_score.white()
+                    if white_score.is_mate():
+                        white_mate = white_score.mate()
+                    elif white_score.score() is not None:
+                        white_cp = int(white_score.score())
+                lines.append(
+                    {
+                        "pv": [move.uci() for move in line_pv],
+                        "depth": line_info.get("depth"),
+                        "white_cp": white_cp,
+                        "white_mate": white_mate,
+                    }
+                )
+
+            # The first line is the recommendation; its full PV is also used
+            # by the Shift continuation-arrow preview.
+            pv = lines[0]["pv"] if lines else []
             if pv:
-                best_move = pv[0].uci()
+                best_move = pv[0]
 
             if best_move and len(best_move) >= 4:
                 from_sq = best_move[:2]
                 to_sq = best_move[2:4]
 
-            self._emit_analysis(fen, best_move, eval_str, from_sq, to_sq)
+            self._emit_analysis(
+                fen,
+                best_move,
+                eval_str,
+                from_sq,
+                to_sq,
+                pv=pv,
+                lines=lines,
+            )
 
         except chess.engine.EngineTerminatedError:
             print("[Engine] Engine process terminated; restarting.")
@@ -461,7 +524,9 @@ class EngineWorker:
             # Non-standard custom positions are common in sandbox mode; show a
             # neutral label rather than tearing down the engine for them.
             print(f"[Engine] Analysis error: {e}")
-            self._emit_analysis(fen, None, "自定义局面", None, None)
+            self._emit_analysis(
+                fen, None, "自定义局面", None, None, pv=[], lines=[]
+            )
 
     def _emit_analysis(
         self,
@@ -470,12 +535,16 @@ class EngineWorker:
         eval_str: str,
         from_sq: Optional[str],
         to_sq: Optional[str],
+        pv: Optional[List[str]] = None,
+        lines: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.latest_best_move = best_move
         self.latest_from_sq = from_sq
         self.latest_to_sq = to_sq
         self.latest_eval_str = eval_str
         self.latest_analysis_fen = fen
+        self.latest_pv = list(pv or [])
+        self.latest_analysis_lines = list(lines or [])
         if self.callback:
             self.callback(best_move, eval_str, from_sq, to_sq)
 

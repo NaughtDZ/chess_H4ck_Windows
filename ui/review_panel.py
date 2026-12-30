@@ -41,6 +41,7 @@ class ReviewPanel(tk.Toplevel):
         on_exit: Callable,
         on_copy_fen: Callable,
         on_export_pgn: Callable,
+        on_suggestion_click: Optional[Callable[[str], None]] = None,
     ):
         super().__init__(parent)
         self.parent = parent
@@ -74,6 +75,7 @@ class ReviewPanel(tk.Toplevel):
         self.on_exit = on_exit
         self.on_copy_fen = on_copy_fen
         self.on_export_pgn = on_export_pgn
+        self.on_suggestion_click = on_suggestion_click
 
         self._visible = False
         self._panel_height = 700
@@ -87,6 +89,7 @@ class ReviewPanel(tk.Toplevel):
         self._variation_signature = None
         self._analysis_running = False
         self._mainline_move_numbers = {}
+        self._suggestion_moves: list[str] = []
 
         self.var_source = tk.StringVar(value="尚未载入棋局")
         self.var_step = tk.StringVar(value="第 0 / 0 步")
@@ -94,6 +97,7 @@ class ReviewPanel(tk.Toplevel):
         self.var_jump = tk.StringVar(value="0")
         self.var_variation_title = tk.StringVar(value="")
         self.var_analysis = tk.StringVar(value="")
+        self.var_suggestions_status = tk.StringVar(value="")
 
         self._build_ui()
         self.withdraw()
@@ -215,6 +219,54 @@ class ReviewPanel(tk.Toplevel):
         track.pack(fill=tk.X, padx=12, pady=(0, 8))
         self.progress = tk.Frame(track, bg=ACCENT)
         self.progress.place(x=0, y=0, relwidth=0, relheight=1)
+
+        # Three clickable engine suggestion lines for the current position.
+        suggestion_frame = tk.Frame(self, bg=BG)
+        suggestion_frame.pack(fill=tk.X, padx=12, pady=(0, 7))
+        suggestion_header = tk.Frame(suggestion_frame, bg=BG)
+        suggestion_header.pack(fill=tk.X, pady=(0, 2))
+        tk.Label(
+            suggestion_header,
+            text="引擎建议变式 · 点击走第一步",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            fg=ACCENT,
+            bg=BG,
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            suggestion_header,
+            textvariable=self.var_suggestions_status,
+            font=("Microsoft YaHei UI", 8),
+            fg=MUTED,
+            bg=BG,
+        ).pack(side=tk.RIGHT)
+        self.suggestion_buttons = []
+        for index in range(3):
+            button = tk.Button(
+                suggestion_frame,
+                text="—",
+                state="disabled",
+                command=lambda i=index: self._on_suggestion_click(i),
+                anchor="w",
+                justify="left",
+                wraplength=self.PANEL_WIDTH - 36,
+                font=("Microsoft YaHei UI", 8),
+                fg=FG,
+                bg=EDIT_BG,
+                activebackground="#173247",
+                activeforeground="#ffffff",
+                disabledforeground="#6b7f98",
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                padx=5,
+                pady=2,
+                cursor="hand2",
+                takefocus=0,
+            )
+            button.pack(fill=tk.X, pady=1)
+            self.suggestion_buttons.append(button)
+        self.var_suggestions_status.set("等待引擎计算…")
+
         list_frame = tk.Frame(self, bg=BG)
         list_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
         self.list_frame = list_frame
@@ -422,6 +474,7 @@ class ReviewPanel(tk.Toplevel):
             self.move_list.delete(0, tk.END)
             self.var_step.set("第 0 / 0 步")
             self.var_analysis.set("")
+            self.set_suggestions([], "尚未载入棋局")
             self._analysis_running = False
             self.btn_analyze_all.configure(state="disabled")
             self.btn_cancel_analysis.configure(state="disabled")
@@ -433,6 +486,47 @@ class ReviewPanel(tk.Toplevel):
             self.var_source.set(self._source_text(game))
             self._populate_moves(game)
         self.set_ply(ply)
+        self.set_suggestions([], "正在计算…")
+
+    def set_suggestions(
+        self,
+        lines: list[tuple[str, str]],
+        status: str = "",
+    ) -> None:
+        """Show up to three clickable engine lines: (display_text, first_uci)."""
+        items = list(lines or [])[:3]
+        self._suggestion_moves = []
+        for index, button in enumerate(self.suggestion_buttons):
+            if index < len(items):
+                item = items[index]
+                if isinstance(item, (tuple, list)) and len(item) >= 2:
+                    text, move = str(item[0]), str(item[1])
+                else:
+                    text, move = str(item), ""
+                self._suggestion_moves.append(move)
+                button.configure(
+                    text=text or f"变式 {index + 1}",
+                    state="normal" if move else "disabled",
+                )
+            else:
+                self._suggestion_moves.append("")
+                button.configure(text="—", state="disabled")
+        if not status:
+            status = f"{len(items)} 条候选" if items else ""
+        self.var_suggestions_status.set(status)
+
+    def _on_suggestion_click(self, index: int) -> None:
+        if not (0 <= index < len(self._suggestion_moves)):
+            return
+        uci = self._suggestion_moves[index]
+        if not uci:
+            return
+        try:
+            self.parent.focus_set()
+        except Exception:
+            pass
+        if self.on_suggestion_click is not None:
+            self.on_suggestion_click(uci)
 
     @staticmethod
     def _source_text(game: ReviewGame) -> str:

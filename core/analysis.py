@@ -255,6 +255,38 @@ def pv_to_san(
     return result
 
 
+def format_pv_san_line(
+    board: chess.Board, pv_ucis: List[str], max_plies: int = 8
+) -> str:
+    """Format a PV as a move-numbered SAN line, e.g. ``1. e4 e5 2. Nf3``.
+
+    A line starting with Black gets ``N...`` on its first move; later White
+    moves get their move number and Black replies are appended directly.
+    Invalid moves stop the line without raising.
+    """
+    try:
+        work = board.copy(stack=False)
+    except Exception:
+        return ""
+    tokens: List[str] = []
+    for raw in list(pv_ucis or [])[:max_plies]:
+        try:
+            move = chess.Move.from_uci(str(raw))
+            if move not in work.legal_moves:
+                break
+            san = work.san(move)
+            if work.turn == chess.WHITE:
+                tokens.append(f"{work.fullmove_number}. {san}")
+            elif not tokens:
+                tokens.append(f"{work.fullmove_number}... {san}")
+            else:
+                tokens.append(san)
+            work.push(move)
+        except Exception:
+            break
+    return " ".join(tokens)
+
+
 def analyze_move_tactics(board: chess.Board, move: chess.Move) -> MoveTactics:
     """Compute tactical facts for one legal move using python-chess only.
 

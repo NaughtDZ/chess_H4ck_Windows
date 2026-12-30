@@ -114,6 +114,8 @@ COLOR_TACTICAL_PIN = "#c084fc"           # Move: pinned enemy pieces
 COLOR_TACTICAL_DISCOVERED = "#f59e0b"    # Move: discovered attacks
 COLOR_TACTICAL_LEGEND_BG = "#0b1220"
 COLOR_TACTICAL_LEGEND_OUTLINE = "#334155"
+COLOR_PV_WHITE = "#5eead4"             # White moves in the Shift PV preview
+COLOR_PV_BLACK = "#f0abfc"             # Black moves in the Shift PV preview
 
 # Engine Analysis Settings
 # These are the built-in defaults.  Users can adjust them at runtime from the
@@ -134,12 +136,17 @@ ENGINE_UNLIMITED_DEPTH = 30
 ENGINE_UNLIMITED_TIME_LIMIT_MS = 1000
 ENGINE_UNLIMITED_MOVE_EVAL_DEPTH = 16
 ENGINE_UNLIMITED_MOVE_EVAL_TIME_LIMIT_MS = 1000
+# Number of continuation plies drawn after the red recommendation when Shift
+# is held (the first PV move is already shown by the red arrow).
+PV_PREVIEW_PLIES = 6
 # Full-game review pre-analysis.  This runs in a separate background
 # Stockfish process so it never blocks interactive move scoring.
 REVIEW_ANALYSIS_DEPTH = 14
 REVIEW_ANALYSIS_TIME_LIMIT_MS = 300
 REVIEW_ANALYSIS_THREADS = 2
 REVIEW_ANALYSIS_HASH_MB = 64
+# Number of plies shown in each of the three review suggestion lines.
+REVIEW_SUGGESTION_PLIES = 8
 # Manual deep analysis ("深度分析") uses a separate full-strength engine and
 # updates progress by depth.  It stops early once a forced mate is proven.
 DEEP_ANALYSIS_TIME_LIMIT_MS = 20000
